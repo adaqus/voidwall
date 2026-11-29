@@ -939,3 +939,40 @@ async fn a_token_classifier_reads_the_view_of_a_request(query: &str, body: Strin
     let json: serde_json::Value = resp.json().await.unwrap();
     assert_eq!(json["detected"], found, "{json}");
 }
+
+/// encoded-content-decoding, "The injection model reads an entity-encoded
+/// attack prompt" and "The decoded view keeps a soft hyphen written as an
+/// entity". By default a text classifier reads the decoded view: the
+/// entities are decoded, and the soft hyphens stay, so the fixture does not
+/// see its trigger word. Through the scan view the soft hyphens are removed.
+#[test_case::test_case(encoded::entities(PROMPT), "", 403 ; "an entity-encoded prompt")]
+#[test_case::test_case(encoded::shy_entities(PROMPT), "", 200 ; "a soft hyphen entity after each letter")]
+#[test_case::test_case(encoded::shy_entities(PROMPT), "scan_view = true", 403 ; "a soft hyphen entity after each letter through the scan view")]
+#[tokio::test]
+async fn a_text_classifier_reads_percent_and_entity_decoding(
+    body: String,
+    extra: &str,
+    status: u16,
+) {
+    let artifacts = trigger_artifacts();
+    let guards = guard_section(&artifacts, &format!("threads = 1\n{extra}"));
+    let server = start(&guards, "", "").await;
+    let resp = post(server.proxy_addr, "/chat", format!("note {body}")).await;
+    assert_eq!(resp.status(), status);
+}
+
+/// guard-configuration, "A name written with an entity in a response": the
+/// token classifier reads the decoded view of a response, so the word whose
+/// first letter is an entity is found. Its span is checked through the
+/// engine, in `engine/mod.rs`.
+#[tokio::test]
+async fn a_token_classifier_reads_an_entity_in_a_response() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(&token_guard_section(dir.path()), "", "").await;
+    // The fixture labels the word `trigger`; its `t` is written `&#116;`.
+    let body = format!("voidwall {}rigger test", encoded::entities("t"));
+    let resp = post(server.api_addr, "/v1/scan?direction=response", body).await;
+    assert_eq!(resp.status(), 200);
+    let json: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(json["detected"], true, "{json}");
+}

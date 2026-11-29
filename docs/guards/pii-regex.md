@@ -74,7 +74,14 @@ In a request, the guard reads the [scan view](README.md#the-scan-view), so a val
 soft hyphen, a backspace, or full-width digits in it is found, and so is a value written
 in base64 or hex in the body. Set `scan_view = false` to read the
 [decoded view](README.md#encoded-runs-and-the-decoded-view) instead: base64 and hex are
-still decoded, and no Unicode is normalized. A response is always read as raw text.
+still decoded, and no Unicode is normalized. In a response, the guard reads the
+[response view](README.md#in-a-response), whatever `scan_view` says.
+
+In a body, in requests and in responses, a value written with
+[percent-encoding or HTML entities](README.md#percent-encoding-and-html-entities), such as
+`jane.doe%40example.com`, is found. In the URL path, the query string, and a header value,
+percent-encoding and entities are not decoded, so such a value is not found there. This
+applies to custom rules too.
 
 ## Overlapping matches
 

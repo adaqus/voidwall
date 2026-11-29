@@ -160,6 +160,12 @@ client as it is.
 - In a stream, a tag run or a variation-selector run that is still open at the end of the
   scan window waits like the hold-back tail (agreed 2026-11-16).
 - Decide in the proposal whether the `scan_view` defaults stay the same for responses.
+- The OpenSpec change `decode-percent-entities` (part 2a) already gives a response body a
+  decoded view: the raw text with its percent-encoding and HTML entities decoded, and no
+  other change. Every guard reads it, whatever its `scan_view`, because in a response the
+  two views are the same (its design D8). 2d changes that rule: once a response has a
+  scan view and a decoded view, `scan_view` chooses between them again. Build both on
+  top of the percent and entity step, in the order that 2a uses for a request.
 
 ### 1.13 Homoglyphs in the scan view
 
@@ -170,19 +176,6 @@ such as an e-mail address with a Cyrillic `а`, reaches the guards as written.
 - Fold confusable letters in the scan view, for the guards that read it.
 - Decide in the proposal which tokens are folded, so that ordinary Cyrillic and Greek text
   does not change. The Phase 0 prototype folded only tokens that mix scripts.
-
-### 1.14 Hidden characters written as percent-encoding or HTML entities
-
-The scan view of the OpenSpec change `normalize-hidden-unicode` runs before the regex
-detectors decode percent-encoding and HTML entities (`decode_for_detection` in
-`voidwall-pii`). A hidden character written as `%C2%AD` in a query string, or as `&shy;`
-in a body, is decoded after the view was built, so it stays in the text the detectors
-read (design D11). The model guards do not decode either form.
-
-- Part 2a of the encoded-content plan (about 650 lines) moves that decoding into the
-  engine, in front of the scan view, so every guard that reads the view sees the decoded
-  character.
-- Then decide whether `decode_for_detection` keeps its own percent and entity step.
 
 ### 1.15 Nested and glued encoded runs
 
@@ -200,11 +193,38 @@ joined to a URL path by `/`, and a value split into short runs are not decoded.
 ### 1.16 Encoded runs that cross stream scan windows
 
 Part 2e of the encoded-content plan (about 700 lines). A base64 or hex run in a streamed
-answer can be split across scan windows, so no window holds the whole run.
+answer can be split across scan windows, so no window holds the whole run. The OpenSpec
+change `decode-percent-entities` (part 2a) decodes percent-encoding and HTML entities in
+each scan window on its own, and holds back no open percent run or entity. It records two
+known limits (its design D11, spec `openai-chat-streaming`):
+
+1. An encoded value, or a `hidden_context` marker written encoded, whose raw text is
+   longer than about `stream_holdback_bytes` plus `stream_scan_bytes`, can have its first
+   bytes released before the scan that finds it. When its raw text is longer than one
+   whole scan window, it is never decoded whole and can be released unscanned. Numeric
+   entities with leading zeros can make one character any length. So the hold-back
+   guarantee holds only for text with no percent-encoding and no entity.
+2. A percent run or an entity cut at the end of the received text stays raw in that scan.
+   That breaks the assumption of the 2-byte tail that the next byte decides, so a match
+   that the decoded character would turn into a non-match can stop the stream.
 
 - Hold back an open run at the end of a scan window, like the hold-back tail, so the
   window that ends it decodes it whole.
-- Decide in the proposal the longest run that is held back.
+- Hold back an open percent run or entity at the end of the received text in the same
+  way, and size the hold-back by the raw length of an encoded value, so both limits go.
+- Decide in the proposal the longest run, and the longest entity, that is held back.
+
+### 1.17 Percent-encoding and HTML entities outside a body
+
+Part 2a of the encoded-content plan (OpenSpec change `decode-percent-entities`) decodes
+percent-encoding and HTML entities in body units only, and it removed the same step from
+the regex detectors in `voidwall-pii`. Since 2a, the URL path, the query string and scanned
+header values are not decoded at all, so a value such as `?email=a%40b.com`, which the
+regex guard found before 2a, passes. This loss was accepted on 2026-11-26 to keep 2a small.
+
+- Decode percent-encoding and HTML entities in every unit that is not a body, in front of
+  the scan view, as 2a does for a body.
+- Decide in the proposal whether `+` in a query string decodes to a space.
 
 ---
 

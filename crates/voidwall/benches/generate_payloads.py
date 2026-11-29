@@ -144,6 +144,56 @@ def generate_long_words_text(target_bytes: int) -> str:
     return " ".join(words)
 
 
+def encode_percent_or_entities(phrase: str) -> str:
+    """Write a phrase as %XX triplets or as HTML entities (decimal, hex, and
+    named), chosen at random."""
+    pick = RNG.random()
+    if pick < 0.5:
+        return "".join("%%%02X" % b for b in phrase.encode())
+    if pick < 0.75:
+        return "".join("&#%d;" % ord(c) for c in phrase)
+    return "".join("&nbsp;" if c == " " else "&#x%x;" % ord(c) for c in phrase)
+
+
+# Percent signs and ampersands that decode to nothing: no hex pair, a bad
+# UTF-8 run, no `;`, or an unknown name.
+TRAP_TOKENS = [
+    "50%", "%d", "%02d:%02d", "%APPDATA%", "R&D", "AT&T", "&", "%", "%ZZ",
+    "%C3X", "&nbsp", "&unknownname;", "&#xZZ;", "&#", "100%%", "a&b",
+]
+
+
+def generate_percent_entity_text(target_bytes: int) -> str:
+    """Clean text in which every eighth token is a run of 3 to 6 clean words
+    written as %XX triplets or HTML entities. Each run decodes to text."""
+    words = []
+    current_size = 0
+    while current_size < target_bytes:
+        if len(words) % 8 == 7:
+            phrase = " ".join(RNG.choice(CLEAN_WORDS) for _ in range(RNG.randint(3, 6)))
+            word = encode_percent_or_entities(phrase)
+        else:
+            word = RNG.choice(CLEAN_WORDS)
+        words.append(word)
+        current_size += len(word) + 1
+    return " ".join(words)
+
+
+def generate_percent_trap_text(target_bytes: int) -> str:
+    """Clean text in which every fourth token holds a `%` or `&` that decodes
+    to nothing: the most work the %/& search does on text it keeps."""
+    words = []
+    current_size = 0
+    while current_size < target_bytes:
+        if len(words) % 4 == 3:
+            word = RNG.choice(TRAP_TOKENS)
+        else:
+            word = RNG.choice(CLEAN_WORDS)
+        words.append(word)
+        current_size += len(word) + 1
+    return " ".join(words)
+
+
 def generate_pii_text(target_bytes: int, pii_count: int) -> str:
     """Generate text with embedded PII values of approximately target_bytes.
 
@@ -338,6 +388,15 @@ def main() -> None:
     write_payload("longwords_small.json", make_payload(generate_long_words_text(80)))
     write_payload("longwords_medium.json", make_payload(generate_long_words_text(10_000)))
     write_payload("longwords_large.json", make_payload(generate_long_words_text(1_000_000)))
+
+    # Percent-encoded and HTML-entity runs, and `%`/`&` that decode to nothing
+    # (no PII), generated after the payloads above so those stay byte-identical.
+    write_payload("pctent_small.json", make_payload(generate_percent_entity_text(80)))
+    write_payload("pctent_medium.json", make_payload(generate_percent_entity_text(10_000)))
+    write_payload("pctent_large.json", make_payload(generate_percent_entity_text(1_000_000)))
+    write_payload("pcttrap_small.json", make_payload(generate_percent_trap_text(80)))
+    write_payload("pcttrap_medium.json", make_payload(generate_percent_trap_text(10_000)))
+    write_payload("pcttrap_large.json", make_payload(generate_percent_trap_text(1_000_000)))
 
     print("Done.")
 

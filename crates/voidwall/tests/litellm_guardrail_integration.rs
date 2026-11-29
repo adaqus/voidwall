@@ -809,6 +809,23 @@ async fn an_email_in_base64_is_decoded_on_the_request_side_only(input_type: &str
     assert_eq!(server.verdict(&payload).await, verdict);
 }
 
+/// encoded-content-decoding, "An entity-encoded email on both LiteLLM
+/// sides".
+#[test_case("request" ; "the request side")]
+#[test_case("response" ; "the response side")]
+#[tokio::test]
+async fn an_entity_encoded_email_is_blocked_on_both_sides(input_type: &str) {
+    let server = Server::start_owning(hidden_unicode::PII, "").await;
+    let mut payload = fixture(REQUEST_TOOLS);
+    payload
+        .as_object_mut()
+        .unwrap()
+        .remove("structured_messages");
+    payload["input_type"] = json!(input_type);
+    payload["texts"] = json!([format!("mail {}", encoded::EMAIL.replace('@', "&#64;"))]);
+    assert_eq!(server.verdict(&payload).await, blocked("EMAIL"));
+}
+
 /// pii-scanning, "A duplicate key on the LiteLLM route". The duplicate is in
 /// a message, where the typed envelope does not see it.
 #[tokio::test]

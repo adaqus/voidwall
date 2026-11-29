@@ -804,13 +804,20 @@ async fn content_types_does_not_apply_to_the_litellm_route() {
 // /v1/scan?direction=response and the hidden context guard
 // ---------------------------------------------------------------------------
 
+/// Serialises the tests that make the `hidden_context` guard report, so the
+/// one that counts its detections sees an exact change.
+static HIDDEN_CONTEXT_METRIC: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// http-api, "The hidden context guard reports a finding", and metrics, "A
-/// response scan detects a marker". No other test in this binary counts the
-/// `hidden_context` guard, so the change is exact.
+/// response scan detects a marker". Every other test in this binary that
+/// counts the `hidden_context` guard holds [`HIDDEN_CONTEXT_METRIC`], so the
+/// change is exact.
 #[tokio::test]
 async fn a_response_scan_reports_a_marker_twice_as_one_finding() {
     use voidwall::config::HiddenContextConfig;
     use voidwall::metrics::GUARD_DETECTIONS_TOTAL;
+
+    let _m = HIDDEN_CONTEXT_METRIC.lock().await;
 
     let mut guards = BuiltinGuards::with_hidden_context(HiddenContextConfig {
         enabled: true,
@@ -970,4 +977,46 @@ async fn a_selector_run_is_reported_as_one_invisible_text_match() {
             "guards": [{"name": "invisible_text", "matches_count": 1, "kinds": ["INVISIBLE_TEXT"]}],
         })
     );
+}
+
+// --- percent-encoding and HTML entities ---
+
+/// encoded-content-decoding, "A percent-encoded email sent to /v1/scan" and
+/// "A percent-encoded email sent to /v1/scan as a response".
+#[test_case("" ; "no direction")]
+#[test_case("?direction=response" ; "the response direction")]
+#[tokio::test]
+async fn a_percent_encoded_email_is_found_in_both_directions(query: &str) {
+    let api = start_toml_api(PII).await;
+    let body = format!("mail {}", encoded::EMAIL.replace('@', "%40"));
+    let json = scan_text_at(&api, query, body).await;
+    assert_eq!(json["kinds"], serde_json::json!(["EMAIL"]));
+}
+
+/// encoded-content-decoding, "A response gets no other decoding": the entity
+/// is decoded to a soft hyphen, which a response keeps.
+#[tokio::test]
+async fn a_soft_hyphen_entity_in_a_response_hides_the_iban() {
+    let api = start_toml_api(PII).await;
+    let body = format!("iban {}", hidden_unicode::hidden_iban("&shy;"));
+    let json = scan_text_at(&api, "?direction=response", body.clone()).await;
+    assert_eq!(json["kinds"], serde_json::json!([]));
+    // The same body as a request is normalized, so the IBAN is found.
+    let json = scan_text_at(&api, "", body).await;
+    assert_eq!(json["kinds"], serde_json::json!(["IBAN"]));
+}
+
+/// hidden-context-guard, "The marker is percent-encoded in a response".
+#[tokio::test]
+async fn a_percent_encoded_marker_is_found_in_a_response() {
+    let _m = HIDDEN_CONTEXT_METRIC.lock().await;
+    let api =
+        start_toml_api("[builtin_guards.hidden_context]\nmarkers = [\"vw-canary-7f3a\"]\n").await;
+    let json = scan_text_at(
+        &api,
+        "?direction=response",
+        "the code is vw-c%61nary-7f3a".into(),
+    )
+    .await;
+    assert_eq!(json["kinds"], serde_json::json!(["HIDDEN_CONTEXT"]));
 }

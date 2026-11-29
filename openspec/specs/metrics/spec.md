@@ -534,7 +534,9 @@ with `direction=response`.
 
 `voidwall_decoded_runs_total` SHALL increment once for each encoded run of a message that
 the `encoded-content-decoding` capability keeps. A run that both the scan view and the
-decoded view keep SHALL count once. A run that is not kept SHALL NOT count. Its
+decoded view keep SHALL count once. A run that is not kept SHALL NOT count. The
+percent-encoding and the HTML entities that the `encoded-content-decoding` capability
+decodes SHALL NOT count, in either direction, and no other metric family counts them. Its
 `encoding` label SHALL be drawn from a fixed set: `base64`, `base64url` or `hex`. The
 `mode`, `route`, and `direction` labels SHALL follow the rules of "Metric label values are
 drawn from fixed sets". The counter SHALL increment whether or not the message is then
@@ -575,4 +577,11 @@ blocked.
 #### Scenario: A response is not counted
 
 - **WHEN** a response body holds a base64 run that would be kept in a request
+- **THEN** `voidwall_decoded_runs_total` does not increment
+
+#### Scenario: Percent-encoding and entities are not counted
+
+- **WHEN** a request body, or a response body, holds an email placeholder with its `@`
+  written as `%40`, another with its `@` written as `&#64;`, and no base64, base64url or
+  hex run
 - **THEN** `voidwall_decoded_runs_total` does not increment

@@ -2553,3 +2553,187 @@ async fn a_tag_run_in_a_chat_request_blocks() {
     assert_block(proxy.post(&payload).await, &["INVISIBLE_TEXT"]).await;
     assert_eq!(upstream.hits(), 0);
 }
+
+// --- percent-encoding and HTML entities ---
+
+/// [`EMAIL`] with its `@` written as `at`.
+fn email_with_at(at: &str) -> String {
+    EMAIL.replace('@', at)
+}
+
+/// A numeric entity for `c` with `zeros` leading zeros.
+fn long_entity(c: char, zeros: usize) -> String {
+    format!("&#{}{};", "0".repeat(zeros), u32::from(c))
+}
+
+/// `text` as content events of `size` bytes each. `text` is ASCII.
+fn small_events(text: &str, size: usize) -> Vec<String> {
+    assert!(text.is_ascii());
+    text.as_bytes()
+        .chunks(size)
+        .map(|c| content(std::str::from_utf8(c).unwrap()))
+        .collect()
+}
+
+/// An upstream that sends each of `events` in a read of its own, then
+/// `[DONE]`, so the proxy scans and releases while the stream runs.
+async fn paced_upstream(events: &[String]) -> Upstream {
+    let mut steps = Vec::new();
+    for event in events {
+        steps.push(Step::Send(event.clone()));
+        steps.push(Step::Wait(Duration::from_millis(5)));
+    }
+    steps.push(Step::Send(DONE.to_string()));
+    Upstream::stream(steps, None).await
+}
+
+/// encoded-content-decoding, "An entity-encoded email in an openai-chat
+/// request".
+#[tokio::test]
+async fn an_entity_encoded_email_in_a_chat_request_answers_400() {
+    let _m = METRICS.lock().await;
+    let upstream = Upstream::clean().await;
+    let proxy = Proxy::start(Setup::default(), &upstream.url).await;
+
+    let text = format!("mail {}", email_with_at("&#64;"));
+    let payload = request(|p| message(p, "user")["content"][0]["text"] = json!(text));
+    assert_block(proxy.post(&payload).await, &["EMAIL"]).await;
+    assert_eq!(upstream.hits(), 0);
+}
+
+/// encoded-content-decoding, "An entity-encoded email in an openai-chat
+/// response".
+#[tokio::test]
+async fn an_entity_encoded_email_in_a_buffered_chat_response_answers_400() {
+    let _m = METRICS.lock().await;
+    let upstream = Upstream::json(200, RESPONSE, |r| {
+        r["choices"][0]["message"]["content"] =
+            json!(format!("Your email is {}", email_with_at("&#64;")))
+    })
+    .await;
+    let proxy = Proxy::start(Setup::default(), &upstream.url).await;
+
+    assert_block(proxy.post(&clean_request()).await, &["EMAIL"]).await;
+}
+
+/// Each scan window is a response body: a window that holds a whole `&#64;`
+/// email, cut across events, decodes it and stops the stream.
+#[tokio::test]
+async fn a_stream_window_that_holds_a_whole_entity_encoded_email_stops() {
+    let _m = METRICS.lock().await;
+    let parts = ["jane.d", "oe&#", "64;exam", "ple.com"].map(content);
+    let upstream = Upstream::sse(recorded_with(&parts)).await;
+    let proxy = Proxy::start(Setup::top(SMALL_WINDOW), &upstream.url).await;
+
+    let error = assert_cut(proxy.post(&stream_request()).await).await;
+    assert_eq!(error["code"], "content_filter");
+    assert_eq!(error["kinds"], json!(["EMAIL"]));
+}
+
+/// openai-chat-streaming, "An entity longer than the hold-back": the entity
+/// is longer than `stream_holdback_bytes` and `stream_scan_bytes` together,
+/// and shorter than `stream_context_bytes`, so a scan decodes it, but only
+/// after its first bytes went out (a known limit).
+#[tokio::test]
+async fn an_entity_longer_than_the_hold_back_stops_after_its_first_bytes_went_out() {
+    let _m = METRICS.lock().await;
+    let entity = long_entity('@', 80);
+    assert!(entity.len() > 32 + 8 && entity.len() < 512);
+    let events = small_events(&format!(" {}", email_with_at(&entity)), 4);
+    let upstream = paced_upstream(&events).await;
+    let proxy = Proxy::start(Setup::top(SMALL_WINDOW), &upstream.url).await;
+
+    let resp = proxy.post(&stream_request()).await;
+    assert_eq!(resp.status(), 200);
+    let body = resp.text().await.unwrap();
+    let error = last_event_error(&body);
+    assert_eq!(error["code"], "content_filter");
+    assert_eq!(error["kinds"], json!(["EMAIL"]));
+    let first = events.iter().find(|e| e.contains("&#")).unwrap();
+    assert!(
+        body.contains(first.as_str()),
+        "the entity's first bytes went out: {body}"
+    );
+}
+
+/// openai-chat-streaming, "An entity longer than a scan window": no scan
+/// holds the whole entity, so none decodes it, and the client receives the
+/// whole stream (a known limit).
+#[tokio::test]
+async fn an_entity_longer_than_a_scan_window_is_never_decoded() {
+    let _m = METRICS.lock().await;
+    let top = "stream_holdback_bytes = 32\nstream_scan_bytes = 8\nstream_context_bytes = 16\n";
+    let entity = long_entity('@', 200);
+    assert!(entity.len() > 16 + 32 + 8);
+    let events = small_events(&format!(" {}", email_with_at(&entity)), 4);
+    let stream = events.concat() + DONE;
+    let upstream = paced_upstream(&events).await;
+    let proxy = Proxy::start(Setup::top(top), &upstream.url).await;
+
+    let resp = proxy.post(&stream_request()).await;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.text().await.unwrap(), stream);
+}
+
+/// openai-chat-streaming, "An entity cut at the end of the received text":
+/// the first read ends with a US SSN and `&#5`, which stays raw, so the
+/// match ends outside the tail and stops the stream, although the whole
+/// number matches no kind (a known limit). The same text written plainly is
+/// forwarded.
+#[test_case("&#5", "3;0", false ; "an entity cut at the end")]
+#[test_case("", "50", true ; "the same text written plainly")]
+#[tokio::test]
+async fn an_entity_cut_at_the_end_of_the_received_text(cut: &str, rest: &str, forwarded: bool) {
+    let _m = METRICS.lock().await;
+    let steps = vec![
+        Step::Send(content(&format!("my number is 123-45-6789{cut}"))),
+        Step::Wait(Duration::from_millis(200)),
+        Step::Send(content(&format!("{rest}, not a social security number")) + DONE),
+    ];
+    let upstream = Upstream::stream(steps, None).await;
+    let proxy = Proxy::start(
+        Setup::top("stream_holdback_bytes = 8\nstream_scan_bytes = 8\n"),
+        &upstream.url,
+    )
+    .await;
+
+    let resp = proxy.post(&stream_request()).await;
+    if forwarded {
+        assert_eq!(resp.status(), 200);
+        let body = resp.text().await.unwrap();
+        assert!(body.ends_with(DONE), "{body}");
+    } else {
+        assert_eq!(stop_code(resp).await, "content_filter");
+    }
+}
+
+/// hidden-context-guard, "A marker written with long entities in a stream":
+/// the marker's first letter is an entity whose leading zeros make the
+/// marker longer than `stream_holdback_bytes` and `stream_scan_bytes`
+/// together, and shorter than `stream_context_bytes`. The stream stops, but
+/// its first bytes already went out (a known limit).
+#[tokio::test]
+async fn a_marker_written_with_long_entities_stops_after_its_first_bytes_went_out() {
+    let _m = METRICS.lock().await;
+    let marker = format!("{}{}", long_entity('v', 60), &MARKER[1..]);
+    assert!(marker.len() > 32 + 8 && marker.len() < 512);
+    let events = small_events(&format!("The code is {marker}. Done."), 4);
+    let upstream = paced_upstream(&events).await;
+    let setup = Setup {
+        top: SMALL_WINDOW,
+        ..Setup::default()
+    };
+    let proxy = Proxy::start_hidden_context(setup, &upstream).await;
+
+    let resp = proxy.post(&stream_request()).await;
+    assert_eq!(resp.status(), 200);
+    let body = resp.text().await.unwrap();
+    let error = last_event_error(&body);
+    assert_eq!(error["code"], "content_filter");
+    assert_eq!(error["kinds"], json!(["HIDDEN_CONTEXT"]));
+    let first = events.iter().find(|e| e.contains("&#")).unwrap();
+    assert!(
+        body.contains(first.as_str()),
+        "the marker's first bytes went out: {body}"
+    );
+}

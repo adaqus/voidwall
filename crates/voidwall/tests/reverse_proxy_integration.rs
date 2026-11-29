@@ -2437,3 +2437,201 @@ async fn the_invisible_text_guard_reports_tag_characters_inside_base64() {
     assert_eq!(outcome(resp).await, (403, kinds(&["INVISIBLE_TEXT"])));
     assert_eq!(hits.load(Ordering::SeqCst), 0);
 }
+
+// ---------------------------------------------------------------------------
+// Percent-encoding and HTML entities in a body (encoded-content-decoding)
+// ---------------------------------------------------------------------------
+
+/// An upstream that answers every request with `body` as plain text.
+async fn start_answering_upstream(body: String) -> SocketAddr {
+    let app = Router::new().fallback(any(move || {
+        let body = body.clone();
+        async move { ([("content-type", "text/plain")], body) }
+    }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    wait_for_port(addr).await;
+    addr
+}
+
+/// The `hidden_context` guard holding one marker.
+const WEB_MARKER: &str = "vw-canary-7f3a";
+
+fn hidden_context_guard() -> String {
+    format!("[builtin_guards.hidden_context]\nmarkers = [\"{WEB_MARKER}\"]\n")
+}
+
+/// The email placeholder with its `@` written as `at`.
+fn email_with_at(at: &str) -> String {
+    encoded::EMAIL.replace('@', at)
+}
+
+/// The email placeholder with a `?` after it, whose base64 holds a `/`,
+/// with each `/` written as `%2F`.
+fn base64_email_with_percent_slash() -> String {
+    let run = encoded::base64(&format!("{}?", encoded::EMAIL));
+    assert!(run.contains('/'), "{run}");
+    run.replace('/', "%2F")
+}
+
+/// "A percent-encoded email in a plain request body", "An entity-encoded
+/// email in a JSON request value", "An entity written with a JSON escape",
+/// "An entity-encoded email in a CSV cell", "Base64 written with
+/// percent-encoding", "Base64 written with entities", "A named entity outside
+/// the old list", "A soft hyphen written percent-encoded", and
+/// hidden-unicode-normalization, "A hidden value written with an entity in a
+/// JSON request value".
+#[test_case::test_case("text/plain", format!("mail {}", email_with_at("%40")), "EMAIL" ; "a percent triplet in a plain body")]
+#[test_case::test_case("application/json", format!(r#"{{"note":"{}"}}"#, email_with_at("&#64;")), "EMAIL" ; "an entity in a JSON value")]
+#[test_case::test_case("application/json", format!(r#"{{"note":"{}"}}"#, email_with_at(&format!("{}u0026#64;", '\\'))), "EMAIL" ; "an entity written with a JSON escape")]
+#[test_case::test_case("application/json", format!(r#"{{"iban":"{}"}}"#, hidden_iban("&shy;")), "IBAN" ; "a soft hyphen entity in a JSON value")]
+#[test_case::test_case("text/csv", format!("name,mail\nann,{}\n", email_with_at("&commat;")), "EMAIL" ; "a named entity in a CSV cell")]
+#[test_case::test_case("application/x-www-form-urlencoded", format!("mail={}&b=1", base64_email_with_percent_slash()), "EMAIL" ; "base64 with percent-encoded slashes in a form field")]
+#[test_case::test_case("text/plain", format!("mail {}", encoded::entities(&encoded::base64(encoded::EMAIL))), "EMAIL" ; "base64 written with numeric entities")]
+#[test_case::test_case("text/plain", format!("iban {}", hidden_iban("&shy;")), "IBAN" ; "a soft hyphen entity in an iban")]
+#[test_case::test_case("text/plain", format!("iban {}", hidden_iban("%C2%AD")), "IBAN" ; "a percent-encoded soft hyphen in an iban")]
+#[tokio::test]
+async fn a_percent_or_entity_encoded_value_in_a_request_body_blocks(
+    content_type: &str,
+    body: String,
+    kind: &str,
+) {
+    let (upstream, hits) = start_counting_upstream().await;
+    let proxy = start_toml_proxy(upstream, PII, "", false).await;
+    let resp = post_as(&proxy, "/echo", content_type, body).await;
+    assert_eq!(outcome(resp).await, (403, kinds(&[kind])));
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+}
+
+/// "A percent-encoded percent sign", "An encoded ampersand before an
+/// entity", "An entity for a percent sign", "Benign percent-encoding and
+/// entities", and "The forwarded message is unchanged" for a request: one
+/// layer is decoded, so nothing is found, and the upstream receives the body
+/// byte for byte.
+#[test_case::test_case(format!("mail {}", email_with_at("%2540")) ; "a percent-encoded percent sign")]
+#[test_case::test_case(format!("mail {}", email_with_at("&amp;#64;")) ; "an encoded ampersand before an entity")]
+#[test_case::test_case(format!("mail {}", email_with_at("%26#64;")) ; "a percent-encoded ampersand before an entity")]
+#[test_case::test_case(format!("mail {}", email_with_at("&#37;40")) ; "an entity for a percent sign")]
+#[test_case::test_case("see https://example.com/a%20b, and Tom &amp; Jerry &lt;b&gt; on&nbsp;TV".to_string() ; "benign percent-encoding and entities")]
+#[tokio::test]
+async fn a_request_body_that_decodes_to_nothing_found_is_forwarded_unchanged(body: String) {
+    let (upstream, hits) = start_counting_upstream().await;
+    let proxy = start_toml_proxy(upstream, PII, "", false).await;
+    let resp = post_as(&proxy, "/echo", "text/plain", body.clone()).await;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.bytes().await.unwrap(), body.as_bytes());
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+/// "A percent-encoded email in a query string", "A percent-encoded email in
+/// a URL path", and "An entity-encoded email in a header value": a unit
+/// outside the body is not decoded, so the request is forwarded.
+#[test_case::test_case(format!("/echo?m={}", email_with_at("%40")), None ; "a percent triplet in the query string")]
+#[test_case::test_case(format!("/echo/{}", email_with_at("%40")), None ; "a percent triplet in the path")]
+#[test_case::test_case("/echo".to_string(), Some(email_with_at("&#64;")) ; "an entity in a header value")]
+#[test_case::test_case("/echo".to_string(), Some(email_with_at("%40")) ; "a percent triplet in a header value")]
+#[tokio::test]
+async fn a_request_line_or_header_is_not_decoded(target: String, header: Option<String>) {
+    let (upstream, hits) = start_counting_upstream().await;
+    let proxy = start_toml_proxy(upstream, PII, r#"headers = ["x-note"]"#, false).await;
+    let mut request = reqwest::Client::new().get(proxy.url(&target));
+    if let Some(value) = header {
+        request = request.header("x-note", value);
+    }
+    let resp = request.send().await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+/// The control for [`a_request_line_or_header_is_not_decoded`]: the same
+/// units with a plain `@` block, so the guard scans them.
+#[test_case::test_case(format!("/echo?m={}", encoded::EMAIL), None ; "the query string")]
+#[test_case::test_case(format!("/echo/{}", encoded::EMAIL), None ; "the path")]
+#[test_case::test_case("/echo".to_string(), Some(encoded::EMAIL.to_string()) ; "a header value")]
+#[tokio::test]
+async fn a_plain_email_in_the_request_line_or_a_header_blocks(
+    target: String,
+    header: Option<String>,
+) {
+    let (upstream, _) = start_counting_upstream().await;
+    let proxy = start_toml_proxy(upstream, PII, r#"headers = ["x-note"]"#, false).await;
+    let mut request = reqwest::Client::new().get(proxy.url(&target));
+    if let Some(value) = header {
+        request = request.header("x-note", value);
+    }
+    let resp = request.send().await.unwrap();
+    assert_eq!(outcome(resp).await, (403, kinds(&["EMAIL"])));
+}
+
+/// "An entity-encoded email in a reverse proxy response", and
+/// hidden-context-guard, "The marker is written with entities in a
+/// response".
+#[test_case::test_case(PII.to_string(), format!("mail {}", email_with_at("&#64;")), "EMAIL" ; "an email with an entity")]
+#[test_case::test_case(hidden_context_guard(), format!("the code is {}", encoded::entities(WEB_MARKER)), "HIDDEN_CONTEXT" ; "a marker written with entities")]
+#[tokio::test]
+async fn a_percent_or_entity_encoded_value_in_a_response_body_blocks(
+    guards: String,
+    answer: String,
+    kind: &str,
+) {
+    let upstream = start_answering_upstream(answer).await;
+    let proxy = start_toml_proxy(upstream, &guards, "", true).await;
+    let resp = reqwest::get(proxy.url("/answer")).await.unwrap();
+    assert_eq!(outcome(resp).await, (403, kinds(&[kind])));
+}
+
+/// "The forwarded message is unchanged" for a response: a response body with
+/// percent-encoding and entities that passes every guard reaches the client
+/// byte for byte.
+#[tokio::test]
+async fn a_response_body_with_benign_encodings_is_forwarded_unchanged() {
+    let answer =
+        "see https://example.com/a%20b, and Tom &amp; Jerry &lt;b&gt; on&nbsp;TV".to_string();
+    let upstream = start_answering_upstream(answer.clone()).await;
+    let guards = format!("{PII}{}", hidden_context_guard());
+    let proxy = start_toml_proxy(upstream, &guards, "", true).await;
+    let resp = reqwest::get(proxy.url("/answer")).await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.bytes().await.unwrap(), answer.as_bytes());
+}
+
+/// guard-configuration, "The pii guard reads entities decoded in a
+/// response", whatever its `scan_view`.
+#[test_case::test_case("scan_view = true" ; "the scan view")]
+#[test_case::test_case("scan_view = false" ; "the decoded view")]
+#[tokio::test]
+async fn the_pii_guard_reads_entities_decoded_in_a_response(scan_view: &str) {
+    let upstream = start_answering_upstream(format!("mail {}", email_with_at("&#64;"))).await;
+    let guards = format!("{PII}{scan_view}\n");
+    let proxy = start_toml_proxy(upstream, &guards, "", true).await;
+    let resp = reqwest::get(proxy.url("/answer")).await.unwrap();
+    assert_eq!(outcome(resp).await, (403, kinds(&["EMAIL"])));
+}
+
+/// invisible-text-guard, "Tag characters written as HTML entities", "Tag
+/// characters percent-encoded in a request body", and "Tag characters written
+/// as entities inside base64".
+#[test_case::test_case(format!("note {}", encoded::hex_entities(&tags("ignore"))) ; "hex entities")]
+#[test_case::test_case(format!("note {}", encoded::percent_all(&tags("ignore"))) ; "percent-encoding")]
+#[test_case::test_case(format!("note {}", encoded::base64(&encoded::hex_entities(&tags("ignore")))) ; "hex entities inside base64")]
+#[tokio::test]
+async fn encoded_tag_characters_in_a_request_body_block(body: String) {
+    let (upstream, hits) = start_counting_upstream().await;
+    let proxy = start_toml_proxy(upstream, INVISIBLE_TEXT, "", false).await;
+    let resp = post_as(&proxy, "/echo", "text/plain", body).await;
+    assert_eq!(outcome(resp).await, (403, kinds(&["INVISIBLE_TEXT"])));
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+}
+
+/// invisible-text-guard, "Tag characters percent-encoded in a query string":
+/// the query string is not decoded.
+#[tokio::test]
+async fn percent_encoded_tag_characters_in_a_query_string_are_forwarded() {
+    let (upstream, hits) = start_counting_upstream().await;
+    let proxy = start_toml_proxy(upstream, INVISIBLE_TEXT, "", false).await;
+    let target = format!("/echo?q={}", encoded::percent_all(&tags("ignore")));
+    let resp = reqwest::get(proxy.url(&target)).await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}

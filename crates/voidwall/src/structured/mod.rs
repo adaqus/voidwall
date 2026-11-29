@@ -29,6 +29,7 @@ pub mod openai_chat_stream;
 pub mod sse;
 
 use std::ops::Range;
+use std::sync::Arc;
 
 /// One string value emitted by a structured-body parser, with its context
 /// and its place in the document. Owned so the raw body buffer can be released
@@ -93,9 +94,39 @@ impl OwnedContextFragment {
 /// scan view removes (`view_len` 0) or replaces.
 ///
 /// It holds positions and lengths only, so its `Debug` prints no scanned
-/// content. An empty map allocates nothing.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct EditMap(Vec<Edit>);
+/// content. An empty map allocates nothing. A map that [`EditMap::shared`]
+/// returned is shared by its clones, which copy no edit.
+#[derive(Clone, Default)]
+pub struct EditMap(Edits);
+
+/// The edits of a map: a vector while the map is built, and shared once it
+/// is done, so a map that several views hold exists once.
+#[derive(Clone)]
+enum Edits {
+    Own(Vec<Edit>),
+    Shared(Arc<Vec<Edit>>),
+}
+
+impl Default for Edits {
+    fn default() -> Self {
+        Self::Own(Vec::new())
+    }
+}
+
+impl PartialEq for EditMap {
+    fn eq(&self, other: &Self) -> bool {
+        self.edits() == other.edits()
+    }
+}
+
+impl Eq for EditMap {}
+
+/// The edits, as a list, whichever way they are held.
+impl std::fmt::Debug for EditMap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("EditMap").field(&self.edits()).finish()
+    }
+}
 
 /// One edit. Positions count from the start of the text: `view` in the
 /// edited text, `raw` in the source.
@@ -119,17 +150,55 @@ impl Edit {
 }
 
 impl EditMap {
+    /// The edits, in order.
+    fn edits(&self) -> &[Edit] {
+        match &self.0 {
+            Edits::Own(edits) => edits,
+            Edits::Shared(edits) => edits,
+        }
+    }
+
+    /// The edits, to add to. A shared map is copied first; no caller adds to
+    /// one.
+    fn own(&mut self) -> &mut Vec<Edit> {
+        match &mut self.0 {
+            Edits::Own(edits) => edits,
+            Edits::Shared(edits) => Arc::make_mut(edits),
+        }
+    }
+
+    /// The same map, shared by its clones from now on: a clone then copies
+    /// no edit. For a map that several views hold, such as the percent and
+    /// entity map of a body (design D6 of `decode-percent-entities`). An empty
+    /// map stays as it is and allocates nothing.
+    pub(crate) fn shared(self) -> EditMap {
+        match self.0 {
+            Edits::Own(mut edits) if !edits.is_empty() => {
+                edits.shrink_to_fit();
+                EditMap(Edits::Shared(Arc::new(edits)))
+            }
+            edits => EditMap(edits),
+        }
+    }
+
+    /// Whether `self` and `other` hold the same shared edits.
+    #[cfg(test)]
+    pub(crate) fn shares_with(&self, other: &EditMap) -> bool {
+        matches!((&self.0, &other.0), (Edits::Shared(a), Edits::Shared(b)) if Arc::ptr_eq(a, b))
+    }
+
     /// Add the next edit: its result starts at `view` in the edited text, and
     /// the bytes it replaced at `raw` in the source. Edits are added in
     /// order. A removal directly after another removal extends it.
     pub(crate) fn push(&mut self, view: usize, raw: usize, view_len: usize, raw_len: usize) {
+        let edits = self.own();
         debug_assert!(
-            self.0
+            edits
                 .last()
                 .is_none_or(|e| e.view_end() <= view && e.raw_end() <= raw),
             "edits are added in order"
         );
-        if let Some(last) = self.0.last_mut()
+        if let Some(last) = edits.last_mut()
             && view_len == 0
             && last.view_len == 0
             && last.view == view
@@ -138,7 +207,7 @@ impl EditMap {
             last.raw_len += raw_len;
             return;
         }
-        self.0.push(Edit {
+        edits.push(Edit {
             view,
             raw,
             view_len,
@@ -148,7 +217,15 @@ impl EditMap {
 
     /// Whether the edited text equals its source.
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.edits().is_empty()
+    }
+
+    /// Whether the byte at edited position `at` is part of the result of an
+    /// edit, and not a byte copied from the source.
+    pub(crate) fn is_edited(&self, at: usize) -> bool {
+        let edits = self.edits();
+        let after = edits.partition_point(|e| e.view_end() <= at);
+        edits.get(after).is_some_and(|e| e.view <= at)
     }
 
     /// The map of a text edited twice: `self` maps a middle text to the
@@ -159,36 +236,45 @@ impl EditMap {
     /// Edits of the two maps whose middle ranges overlap become one edit
     /// that covers all of them. A removal of `self` at the edge of an edit of
     /// `second` stays a removal of its own, so it stays outside a span that
-    /// ends or starts there. The result maps a span as the two maps do in
-    /// turn, as long as no edit of `self` with a result of more than one
-    /// byte crosses an edge of an edit of `second`. The scan view never makes
-    /// one: a decoded tag or selector run is spaced on both sides, so a
-    /// base64 run lies inside it or outside it.
+    /// ends or starts there. A removal of `second` that starts inside an edit
+    /// of `self` and ends after it is cut at its end, and its rest stays a
+    /// removal of its own: the scan view removes the second character of an
+    /// entity of two characters and a soft hyphen after it as one removal
+    /// (design D5 of `decode-percent-entities`). The result maps a span as the two maps do
+    /// in turn, as long as no edit of `self` with a result of more than one
+    /// byte crosses an edge of an edit of `second` that has a result. The
+    /// scan view never makes one: a decoded tag or selector run is spaced on
+    /// both sides, so a base64 run lies inside it or outside it. The decoded
+    /// view makes one when `&bne;` (`=` and U+20E5) pads a base64 run, and
+    /// the run and the entity become one edit.
     pub(crate) fn compose(&self, second: &EditMap) -> EditMap {
-        let (first, second) = (&self.0, &second.0);
+        let (first, second) = (self.edits(), second.edits());
         // The range of an edit in the middle text.
         let mid_first = |e: &Edit| (e.view, e.view_end());
         let mid_second = |e: &Edit| (e.raw, e.raw_end());
         let mut out = EditMap::default();
         let (mut i, mut j) = (0, 0);
+        // The rest of `second[j]` after a cut, in its place.
+        let mut rest: Option<Edit> = None;
         // The end of the last edit taken from each map: its middle position,
         // and its source position (for `self`) or final position (for
         // `second`). Between edits a map is the identity, so these place any
         // middle position that no later edit holds.
         let (mut first_mid, mut first_raw) = (0, 0);
         let (mut second_mid, mut second_view) = (0, 0);
+        // The next edit of `second`: the rest of a cut one, if any.
+        let next_second = |j: usize, rest: Option<Edit>| rest.or_else(|| second.get(j).copied());
         while i < first.len() || j < second.len() {
             // A group starts with the edit that starts first in the middle
             // text; on a tie, with the edit of `self`, so that a removal there
             // stays a group of its own.
-            let starts_first = match (first.get(i), second.get(j)) {
+            let starts_first = match (first.get(i), next_second(j, rest)) {
                 (Some(a), Some(b)) => a.view <= b.raw,
                 (a, _) => a.is_some(),
             };
-            let (start, mut end) = if starts_first {
-                mid_first(&first[i])
-            } else {
-                mid_second(&second[j])
+            let (start, mut end) = match next_second(j, rest) {
+                Some(b) if !starts_first => mid_second(&b),
+                _ => mid_first(&first[i]),
             };
             let view = second_view + (start - second_mid);
             let raw = first_raw + (start - first_mid);
@@ -211,12 +297,24 @@ impl EditMap {
                     end = end.max(a.view_end());
                     (first_mid, first_raw) = (a.view_end(), a.raw_end());
                     i += 1;
-                } else if let Some(b) = second.get(j)
-                    && ((seed && !starts_first) || (!seed && joins(mid_second(b), end)))
+                } else if let Some(b) = next_second(j, rest)
+                    && ((seed && !starts_first) || (!seed && joins(mid_second(&b), end)))
                 {
-                    end = end.max(b.raw_end());
-                    (second_mid, second_view) = (b.raw_end(), b.view_end());
-                    j += 1;
+                    if !seed && b.view_len == 0 && b.raw_end() > end {
+                        // A removal that ends after the group: the group
+                        // takes its part before `end`, and the rest waits.
+                        (second_mid, second_view) = (end, b.view);
+                        rest = Some(Edit {
+                            raw: end,
+                            raw_len: b.raw_end() - end,
+                            ..b
+                        });
+                    } else {
+                        end = end.max(b.raw_end());
+                        (second_mid, second_view) = (b.raw_end(), b.view_end());
+                        rest = None;
+                        j += 1;
+                    }
                 } else {
                     break;
                 }
@@ -246,19 +344,20 @@ impl EditMap {
     fn raw(&self, at: usize, end: bool) -> usize {
         // The edits that lie wholly before `at`. A removal at `at` counts for
         // a span start; a result that ends at `at` counts for both.
-        let before = self.0.partition_point(|e| {
+        let edits = self.edits();
+        let before = edits.partition_point(|e| {
             if end {
                 e.view_end() < at || (e.view_end() == at && e.view_len > 0)
             } else {
                 e.view_end() <= at
             }
         });
-        if let Some(&inside) = self.0.get(before)
+        if let Some(&inside) = edits.get(before)
             && inside.view < at
         {
             return if end { inside.raw_end() } else { inside.raw };
         }
-        match before.checked_sub(1).map(|i| self.0[i]) {
+        match before.checked_sub(1).map(|i| edits[i]) {
             // Only unchanged bytes lie between the last edit and `at`.
             Some(last) => last.raw_end() + (at - last.view_end()),
             None => at,
@@ -408,6 +507,15 @@ mod tests {
     }
 
     #[test]
+    fn a_byte_is_edited_inside_the_result_of_an_edit_only() {
+        // Edited: `a`, a removal, a 2-byte result, `b`.
+        let edits = map(&[(1, 1, 0, 2), (1, 3, 2, 6)]);
+        let edited: Vec<bool> = (0..4).map(|at| edits.is_edited(at)).collect();
+        assert_eq!(edited, [false, true, true, false]);
+        assert!(!EditMap::default().is_edited(0));
+    }
+
+    #[test]
     fn a_removal_after_a_removal_extends_it() {
         let edits = map(&[(2, 2, 0, 2), (2, 4, 0, 3)]);
         assert_eq!(edits, map(&[(2, 2, 0, 5)]));
@@ -438,6 +546,19 @@ mod tests {
             "the removal before is outside"
         );
         assert_eq!(composed.raw_range(8..9), 15..16);
+    }
+
+    /// Source `&nvlt;&shy;`: the middle text is `<`, U+20D2 and U+00AD, two
+    /// edits of 6 and 5 source bytes; the final text `<` removes the last two
+    /// characters as one removal. The removal is cut at the end of the
+    /// entity, so `&shy;` stays a removal of its own, outside a span over `<`.
+    #[test]
+    fn a_removal_that_ends_after_an_edit_is_cut_at_its_end() {
+        let first = map(&[(0, 0, 4, 6), (4, 6, 2, 5)]);
+        let second = map(&[(1, 1, 0, 5)]);
+        let composed = first.compose(&second);
+        assert_eq!(composed, map(&[(0, 0, 1, 6), (1, 6, 0, 5)]));
+        assert_eq!(composed.raw_range(0..1), 0..6);
     }
 
     /// A span maps through the scan view's edits and then through the escape

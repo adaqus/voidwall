@@ -617,19 +617,9 @@ mod tests {
         ; "email in url path"
     )]
     #[test_case(
-        "/api/users/user%40example.com/profile",
-        PiiKind::Email, "user%40example.com"
-        ; "email percent encoded in url path"
-    )]
-    #[test_case(
         "/lookup?ssn=123-45-6789",
         PiiKind::UsSsn, "123-45-6789"
         ; "ssn in query string"
-    )]
-    #[test_case(
-        "/lookup?ssn=123%2D45%2D6789",
-        PiiKind::UsSsn, "123%2D45%2D6789"
-        ; "ssn percent encoded in query string"
     )]
     #[test_case(
         "/verify?card=4111111111111111",
@@ -738,17 +728,6 @@ mod tests {
         PiiKind::PersonName, "John"
         ; "name among multiple query params"
     )]
-    // Percent-encoded keyword separators in URL paths
-    #[test_case(
-        "/log?phone%3A%20555-123-4567",
-        PiiKind::UsPhoneNumber, "555-123-4567"
-        ; "phone with encoded colon in url"
-    )]
-    #[test_case(
-        "/data?passport%3A123456789",
-        PiiKind::PassportNumber, "123456789"
-        ; "passport with encoded colon in url"
-    )]
     // Array bracket notation in query string
     #[test_case(
         "/form?par=1&user[last_name]=Maurice",
@@ -787,6 +766,21 @@ mod tests {
             "expected 1 match for {kind:?} in: {input}"
         );
         assert_eq!(&input[matches[0].start..matches[0].end], expected_span);
+    }
+
+    // The scanner reads a URL as raw text: it does not decode percent-encoding,
+    // and the proxy does not decode the path or the query string either.
+    #[test_case("/api/users/user%40example.com/profile", PiiKind::Email ; "email percent encoded in url path")]
+    #[test_case("/lookup?ssn=123%2D45%2D6789", PiiKind::UsSsn ; "ssn percent encoded in query string")]
+    #[test_case("/log?phone%3A%20555-123-4567", PiiKind::UsPhoneNumber ; "phone with encoded colon in url")]
+    #[test_case("/data?passport%3A123456789", PiiKind::PassportNumber ; "passport with encoded colon in url")]
+    fn reads_percent_encoding_in_url_as_raw_text(input: &str, kind: PiiKind) {
+        let scanner = &*SCANNER;
+        let matches = scanner.mark_piis(input);
+        assert!(
+            matches.iter().all(|m| m.kind != kind),
+            "expected no {kind:?} match in: {input}"
+        );
     }
 
     // --- secrets ---
@@ -979,10 +973,11 @@ mod tests {
         PiiKind::Email, "user@example.com"
         ; "matomo custom dimension email"
     )]
-    // PII in action_name (page title)
+    // PII in action_name (page title). `%20` is not decoded, and a raw `%`
+    // is allowed in a local part, so the span starts at the title.
     #[test_case(
         "/matomo.php?idsite=1&rec=1&action_name=Profile%20of%20user@example.com",
-        PiiKind::Email, "user@example.com"
+        PiiKind::Email, "Profile%20of%20user@example.com"
         ; "matomo action name contains email"
     )]
     // Credit card in event value (e.g. mis-instrumented payment tracking)
@@ -1063,10 +1058,10 @@ mod tests {
         PiiKind::Email, "user@example.com"
         ; "ga ua dr contains email"
     )]
-    // UA — PII in document title (dt)
+    // UA — PII in document title (dt); `%20` is not decoded, as above
     #[test_case(
         "/collect?v=1&tid=UA-123456-1&cid=555&t=pageview&dt=Profile%20of%20user@example.com",
-        PiiKind::Email, "user@example.com"
+        PiiKind::Email, "Profile%20of%20user@example.com"
         ; "ga ua dt contains email"
     )]
     // UA — PII in custom dimensions (cd1, cd2, ...)
@@ -1122,10 +1117,10 @@ mod tests {
         PiiKind::UsSsn, "123-45-6789"
         ; "ga4 dr contains ssn"
     )]
-    // GA4 — PII in document title (dt)
+    // GA4 — PII in document title (dt); `%20` is not decoded, as above
     #[test_case(
         "/g/collect?v=2&tid=G-ABC123&cid=555&en=page_view&dt=Order%20for%20user@example.com",
-        PiiKind::Email, "user@example.com"
+        PiiKind::Email, "Order%20for%20user@example.com"
         ; "ga4 dt contains email"
     )]
     // GA4 — IP address in event parameter

@@ -15,7 +15,7 @@
 
 use std::sync::Arc;
 
-use crate::config::{HiddenContextConfig, markers_regex};
+use crate::config::{HiddenContextConfig, decoded_marker, markers_regex};
 use crate::error::Error;
 
 use super::finding::{Finding, Span};
@@ -29,19 +29,23 @@ pub(crate) const HIDDEN_CONTEXT_KIND: &str = "HIDDEN_CONTEXT";
 pub(crate) struct HiddenContextGuard {
     name: Arc<str>,
     interest: Interest,
-    /// Every marker, as one case-insensitive alternation of literals. The
-    /// markers are held nowhere else. A bytes regex, so a body that is not
-    /// valid UTF-8 is still searched.
+    /// Every marker, with its percent-encoding and HTML entities decoded, as
+    /// one case-insensitive alternation of literals. The engine passes the
+    /// guard each response body with the same decoding, so a marker matches
+    /// whichever way the configuration or the body writes it. The markers
+    /// are held nowhere else. A bytes regex, so a body that is not valid
+    /// UTF-8 is still searched.
     markers: regex::bytes::Regex,
 }
 
 impl HiddenContextGuard {
     /// Build the guard from its section. Validation has already rejected an
-    /// empty list and an empty marker.
+    /// empty list and a marker that decodes to nothing.
     pub(crate) fn new(name: &str, config: &HiddenContextConfig) -> Result<Self, Error> {
-        // Validation compiled the same regex. The error is left out: its text
-        // can quote the pattern.
-        let markers = markers_regex(&config.markers).map_err(|_| {
+        // Each marker is decoded once, here. Validation compiled the same
+        // regex. The error is left out: its text can quote the pattern.
+        let decoded: Vec<_> = config.markers.iter().map(|m| decoded_marker(m)).collect();
+        let markers = markers_regex(&decoded).map_err(|_| {
             Error::Config(format!(
                 "builtin_guards.{name}: the markers cannot be compiled"
             ))
@@ -244,6 +248,42 @@ mod tests {
     async fn a_marker_split_across_two_json_values_does_not_match() {
         let units = structured(&[("blue", 8), ("fin", 20)]);
         assert!(detect(&guard(&["bluefin"]), units).await.is_empty());
+    }
+
+    // --- A marker is decoded at startup ---
+
+    /// hidden-context-guard, "A marker configured with a percent triplet",
+    /// "A marker configured with an entity" and "A marker with an ampersand
+    /// that is not an entity", for a body that holds the decoded text.
+    #[test_case(&["acme%20canary"], "the acme canary sang", Span::new(4, 15) ; "a percent triplet")]
+    #[test_case(&["R&amp;D-key"], "the R&D-key here", Span::new(4, 11) ; "an entity")]
+    #[test_case(&["R&D-key"], "the R&D-key here", Span::new(4, 11) ; "an ampersand that is not an entity")]
+    #[tokio::test]
+    async fn the_guard_matches_the_decoded_marker(markers: &[&str], text: &str, span: Span) {
+        let findings = detect(&guard(markers), body(text)).await;
+        assert_eq!(spans(&findings), vec![Some(span)]);
+    }
+
+    /// A body that writes the marker percent-encoded matches too: the engine
+    /// passes the guard the body decoded in the same way.
+    #[test_case("acme canary" ; "plain")]
+    #[test_case("acme%20canary" ; "percent-encoded")]
+    #[tokio::test]
+    async fn an_encoded_marker_matches_a_body_written_either_way(text: &str) {
+        use crate::engine::{BlockPolicy, Engine};
+        let engine = Engine::with_guards(vec![Box::new(guard(&["acme%20canary"]))]);
+        let units = body(text).into_shared();
+        let result = engine
+            .guard(
+                units,
+                &engine.select(None),
+                Direction::Response,
+                BlockPolicy::Never,
+                OnError::FailClose,
+            )
+            .await;
+        assert_eq!(result.kinds(), [HIDDEN_CONTEXT_KIND.to_string()]);
+        assert_eq!(result.findings()[0].span, Some(Span::new(0, text.len())));
     }
 
     /// The context is a key path, not a value the model wrote.

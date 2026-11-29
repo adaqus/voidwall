@@ -89,6 +89,38 @@ pub fn decode_hex(text: &str) -> Vec<u8> {
         .collect()
 }
 
+/// `text` with every character written as a decimal numeric entity.
+pub fn entities(text: &str) -> String {
+    text.chars()
+        .map(|c| format!("&#{};", u32::from(c)))
+        .collect()
+}
+
+/// `text` with every character written as a hex numeric entity.
+pub fn hex_entities(text: &str) -> String {
+    text.chars()
+        .map(|c| format!("&#x{:X};", u32::from(c)))
+        .collect()
+}
+
+/// `text` with every UTF-8 byte written as a percent triplet.
+pub fn percent_all(text: &str) -> String {
+    text.bytes().map(|b| format!("%{b:02X}")).collect()
+}
+
+/// `text` with `&shy;` after each of its letters.
+pub fn shy_entities(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_alphabetic() {
+                format!("{c}&shy;")
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
+}
+
 #[test]
 fn the_writers_round_trip() {
     for text in [EMAIL, EMAIL_2, PESEL, "a", "ab", "abc", "zażółć \u{1F600}"] {
@@ -103,4 +135,12 @@ fn the_writers_round_trip() {
     assert_eq!(base64(EMAIL), "amFuZS5kb2VAZXhhbXBsZS5jb20=");
     assert_eq!(hex(PESEL), "3434303531343031333539");
     assert_eq!(base64url("\u{FB}\u{FF}"), "w7vDvw");
+}
+
+#[test]
+fn the_web_writers_write_known_values() {
+    assert_eq!(entities("a@"), "&#97;&#64;");
+    assert_eq!(hex_entities("\u{E0069}"), "&#xE0069;");
+    assert_eq!(percent_all("@\u{E9}"), "%40%C3%A9");
+    assert_eq!(shy_entities("ab c"), "a&shy;b&shy; c&shy;");
 }
