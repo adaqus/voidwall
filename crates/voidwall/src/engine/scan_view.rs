@@ -12,6 +12,10 @@
 //! 5. ZWJ and ZWNJ between ASCII characters are removed;
 //! 6. combining marks used as decoration are removed.
 //!
+//! In a body the steps run after percent and entity decoding. A backspace
+//! that this decoding produced deletes nothing in step 2: it is removed like
+//! the other C0 controls ([`Produced`]).
+//!
 //! The code gives the same result in two passes. Steps 1 and 2 keep a list of
 //! the byte ranges that stay, because a backspace can delete a character any
 //! distance back. Steps 3 to 6 are one forward pass through small stages, each
@@ -344,19 +348,62 @@ pub(super) fn view(content: &UnitContent) -> Option<UnitContent> {
     }
 }
 
+/// The characters of a text that percent and entity decoding produced
+/// (design D6a of `decode-percent-entities`). Step 2 removes such a
+/// backspace like any other control character: it deletes nothing.
+#[derive(Clone, Copy)]
+pub(super) enum Produced<'a> {
+    /// None: the text is raw, or only its escapes are decoded.
+    Nothing,
+    /// The bytes inside the result of an edit of this map, the map of the
+    /// decoding.
+    By(&'a EditMap),
+    /// Every character: the decoded text of a kept run, whose keep test
+    /// refused every raw control other than tab, line feed and carriage
+    /// return.
+    Every,
+}
+
+impl Produced<'_> {
+    fn holds(self, at: usize) -> bool {
+        match self {
+            Produced::Nothing => false,
+            Produced::By(edits) => edits.is_edited(at),
+            Produced::Every => true,
+        }
+    }
+}
+
 /// The scan view of `bytes` and its edit map, or `None` when the view is
 /// `bytes`.
 pub(super) fn normalize(bytes: &[u8]) -> Option<(Vec<u8>, EditMap)> {
+    normalize_produced(bytes, Produced::Nothing)
+}
+
+/// [`normalize`] for a text where `produced` names the characters that
+/// percent and entity decoding produced.
+pub(super) fn normalize_produced(
+    bytes: &[u8],
+    produced: Produced<'_>,
+) -> Option<(Vec<u8>, EditMap)> {
     if !may_change(bytes) {
         return None;
     }
-    let (view, edits) = pass(bytes, true);
+    let (view, edits) = pass(bytes, true, produced);
     (!edits.is_empty()).then_some((view, edits))
 }
 
 /// [`normalize`] for a string. The view of valid UTF-8 is valid UTF-8.
 pub(super) fn normalize_str(text: &str) -> Option<(String, EditMap)> {
-    let (view, edits) = normalize(text.as_bytes())?;
+    normalize_str_produced(text, Produced::Nothing)
+}
+
+/// [`normalize_produced`] for a string.
+pub(super) fn normalize_str_produced(
+    text: &str,
+    produced: Produced<'_>,
+) -> Option<(String, EditMap)> {
+    let (view, edits) = normalize_produced(text.as_bytes(), produced)?;
     match String::from_utf8(view) {
         Ok(view) => Some((view, edits)),
         Err(_) => {
@@ -372,7 +419,7 @@ fn inner_view(text: &str) -> String {
     if !may_change(text.as_bytes()) {
         return text.to_owned();
     }
-    let (view, _) = pass(text.as_bytes(), false);
+    let (view, _) = pass(text.as_bytes(), false, Produced::Nothing);
     String::from_utf8(view).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
@@ -419,8 +466,8 @@ fn may_change(bytes: &[u8]) -> bool {
 
 /// Every step over `bytes`: the view and its edit map. `decode_selectors` is
 /// false for the decoded text of a selector run, which is not decoded again.
-fn pass(bytes: &[u8], decode_selectors: bool) -> (Vec<u8>, EditMap) {
-    let kept = steps_1_and_2(bytes);
+fn pass(bytes: &[u8], decode_selectors: bool, produced: Produced<'_>) -> (Vec<u8>, EditMap) {
+    let kept = steps_1_and_2(bytes, produced);
     let mut writer = Writer::new(bytes);
     {
         let mut marks = Marks::new(&mut writer);
@@ -449,13 +496,15 @@ fn pass(bytes: &[u8], decode_selectors: bool) -> (Vec<u8>, EditMap) {
 /// Steps 1 and 2 without the removal of the other C0 controls: the byte
 /// ranges that stay, in order. A backspace deletes the character before it,
 /// which may be a control character, so the controls are removed afterwards.
-fn steps_1_and_2(bytes: &[u8]) -> Vec<std::ops::Range<usize>> {
+/// A backspace that `produced` holds deletes nothing: it stays as any other
+/// control character does, and is removed afterwards.
+fn steps_1_and_2(bytes: &[u8], produced: Produced<'_>) -> Vec<std::ops::Range<usize>> {
     let mut kept: Vec<std::ops::Range<usize>> = Vec::new();
     for (at, ch) in chars(bytes) {
         let end = at + ch.len();
         match ch {
             Ch::Char(c) if is_removed(c) => {}
-            Ch::Char(BACKSPACE) => delete_last(&mut kept, bytes),
+            Ch::Char(BACKSPACE) if !produced.holds(at) => delete_last(&mut kept, bytes),
             _ => match kept.last_mut() {
                 Some(last) if last.end == at => last.end = end,
                 _ => kept.push(at..end),
@@ -1250,7 +1299,7 @@ mod tests {
     #[test_case(b"a\xffb" ; "an invalid byte alone")]
     fn text_no_rule_changes_is_returned_as_it_is(input: &[u8]) {
         assert!(normalize(input).is_none());
-        assert!(!may_change(input) || pass(input, true).1.is_empty());
+        assert!(!may_change(input) || pass(input, true, Produced::Nothing).1.is_empty());
         assert_eq!(reference::view(input), input);
     }
 

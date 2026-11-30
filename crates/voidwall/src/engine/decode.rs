@@ -8,6 +8,12 @@
 //! and its result is kept only when it is Latin text (see [`keep`]). A kept
 //! run is replaced by its text, with no space around it.
 //!
+//! The runs are searched in a text whose percent-encoding and entities are
+//! already decoded (`web_decode`), so a run written with `%2F` or with
+//! entities is found. The keep test reads a run's decoded bytes as they are;
+//! the percent-encoding and entities of a kept run's text are decoded after
+//! it.
+//!
 //! Only one layer is decoded: the decoded text is not searched again.
 //!
 //! The view is never longer than its input: base64 decodes 4 characters to at
@@ -20,8 +26,9 @@ use bytes::Bytes;
 
 use crate::structured::{EditMap, OwnedContextFragment};
 
-use super::scan_view::{self, Class};
+use super::scan_view::{self, Class, Produced};
 use super::unit::UnitContent;
+use super::web_decode;
 
 // ---------------------------------------------------------------------------
 // Encodings and counts
@@ -374,9 +381,23 @@ struct Kept {
 }
 
 impl Kept {
-    /// The text the scan view holds.
+    /// The text the scan view holds: the decoded text with its
+    /// percent-encoding and entities decoded, then normalized. Every control
+    /// character in it came from that decoding, since the keep test refused
+    /// the others, so a backspace in it deletes nothing (design D6a of
+    /// `decode-percent-entities`).
     fn scan(self) -> String {
-        self.normalized.unwrap_or(self.decoded)
+        match web_decode::decode_str(&self.decoded) {
+            None => self.normalized.unwrap_or(self.decoded),
+            Some(text) => scan_view::normalize_str_produced(&text, Produced::Every)
+                .map_or(text, |(text, _)| text),
+        }
+    }
+
+    /// The text the decoded view holds: the decoded text with its
+    /// percent-encoding and entities decoded.
+    fn decoded_text(self) -> String {
+        web_decode::decode_str(&self.decoded).unwrap_or(self.decoded)
     }
 }
 
@@ -422,23 +443,18 @@ pub(super) struct Decoded {
     pub(super) kept: Vec<(usize, Encoding)>,
 }
 
-/// The decoded view of `bytes`: each kept run replaced by its decoded text.
-/// `None` when no run is kept.
+/// The runs of `bytes` decoded for the decoded view: each kept run replaced
+/// by its decoded text, with the percent-encoding and entities of that text
+/// decoded. `None` when no run is kept.
 pub(super) fn decoded_view(bytes: &[u8]) -> Option<Decoded> {
     decode(bytes, Kept::decoded_text)
 }
 
 /// The runs of `bytes`, a normalized text, decoded for the scan view: each
-/// kept run replaced by its normalized decoded text. `None` when no run is
-/// kept.
+/// kept run replaced by its decoded text, with its percent-encoding and
+/// entities decoded, then normalized. `None` when no run is kept.
 pub(super) fn scan_decode(bytes: &[u8]) -> Option<Decoded> {
     decode(bytes, Kept::scan)
-}
-
-impl Kept {
-    fn decoded_text(self) -> String {
-        self.decoded
-    }
 }
 
 fn decode(bytes: &[u8], text: fn(Kept) -> String) -> Option<Decoded> {
@@ -471,7 +487,8 @@ fn decode(bytes: &[u8], text: fn(Kept) -> String) -> Option<Decoded> {
 }
 
 /// A kept run of a unit: the offset of its fragment (0 in a plain-text unit),
-/// its start in the text before any view was built, and its encoding.
+/// its start in the text before any view was built, before percent and
+/// entity decoding too, and its encoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct KeptRun {
     pub(super) fragment: usize,
@@ -487,86 +504,135 @@ fn kept_runs(fragment: usize, kept: &[(usize, Encoding)]) -> impl Iterator<Item 
     })
 }
 
-/// The decoded view of a body unit and its kept runs, or `None` when no run
-/// is kept. A structured unit is decoded value by value.
-pub(super) fn decoded_content(content: &UnitContent) -> Option<(UnitContent, Vec<KeptRun>)> {
-    match content {
-        UnitContent::PlainText { bytes, edits } => {
-            debug_assert!(edits.is_empty(), "the view is built from raw text");
-            let decoded = decoded_view(bytes)?;
-            let kept = kept_runs(0, &decoded.kept).collect();
-            Some((
-                UnitContent::PlainText {
-                    bytes: Bytes::from(decoded.view),
-                    edits: decoded.edits,
-                },
-                kept,
-            ))
-        }
-        UnitContent::Structured { fragments } => {
-            fragments_view(fragments, |value| decoded_view(value.as_bytes()))
-        }
-    }
+/// The decoded view of a body unit and its kept runs (design D6 of
+/// `decode-percent-entities`): its percent-encoding and entities decoded,
+/// then its runs, then the percent-encoding and entities of each kept run's
+/// text. `web` is the unit with its percent-encoding and entities decoded,
+/// or `None` when nothing in it decodes, so the decoding is done once for
+/// both views. `None` when the view is the raw text. A structured unit is
+/// decoded value by value.
+pub(super) fn decoded_content(
+    content: &UnitContent,
+    web: Option<&UnitContent>,
+) -> Option<(UnitContent, Vec<KeptRun>)> {
+    view_content(content, web, decoded_text)
 }
 
-/// The scan view of a body unit and its kept runs: normalized, then decoded,
-/// then each decoded text normalized. `None` when it is the raw text.
-pub(super) fn scan_content(content: &UnitContent) -> Option<(UnitContent, Vec<KeptRun>)> {
-    match content {
-        UnitContent::PlainText { bytes, edits } => {
-            debug_assert!(edits.is_empty(), "the view is built from raw text");
-            let scan = scan_text(bytes)?;
-            let kept = kept_runs(0, &scan.kept).collect();
-            Some((
-                UnitContent::PlainText {
-                    bytes: Bytes::from(scan.view),
-                    edits: scan.edits,
-                },
-                kept,
-            ))
-        }
-        UnitContent::Structured { fragments } => {
-            fragments_view(fragments, |value| scan_text(value.as_bytes()))
-        }
-    }
+/// The scan view of a body unit and its kept runs: its percent-encoding and
+/// entities decoded, then normalized, then its runs decoded, then each kept
+/// run's text decoded for percent-encoding and entities and normalized.
+/// `web` is as for [`decoded_content`]. `None` when the view is the raw
+/// text.
+pub(super) fn scan_content(
+    content: &UnitContent,
+    web: Option<&UnitContent>,
+) -> Option<(UnitContent, Vec<KeptRun>)> {
+    view_content(content, web, scan_text)
 }
 
-/// The scan view of `bytes`: its map to `bytes`, and its kept runs with their
-/// start in `bytes`.
-fn scan_text(bytes: &[u8]) -> Option<Decoded> {
-    let normalized = scan_view::normalize(bytes);
-    let base = normalized
-        .as_ref()
-        .map_or(bytes, |(view, _)| view.as_slice());
-    let Some(decoded) = scan_decode(base) else {
-        return normalized.map(|(view, edits)| Decoded {
-            view,
-            edits,
-            kept: Vec::new(),
-        });
+/// A view of a body unit: `text` builds the view of the text of `web`, or of
+/// `content` when `web` is `None`, from that text and its map to the raw
+/// text. When `text` changes nothing, the view is `web`.
+fn view_content(
+    content: &UnitContent,
+    web: Option<&UnitContent>,
+    text: fn(&[u8], &EditMap) -> Option<Decoded>,
+) -> Option<(UnitContent, Vec<KeptRun>)> {
+    let view = match web.unwrap_or(content) {
+        UnitContent::PlainText { bytes, edits } => text(bytes, edits).map(|view| {
+            let kept = kept_runs(0, &view.kept).collect();
+            (
+                UnitContent::PlainText {
+                    bytes: Bytes::from(view.view),
+                    edits: view.edits,
+                },
+                kept,
+            )
+        }),
+        UnitContent::Structured { fragments } => {
+            fragments_view(fragments, |f| text(f.value.as_bytes(), &f.view))
+        }
     };
-    Some(match normalized {
-        None => decoded,
-        Some((_, normalize)) => Decoded {
-            kept: decoded
-                .kept
-                .iter()
-                .map(|&(start, e)| (normalize.raw_range(start..start).start, e))
-                .collect(),
-            edits: normalize.compose(&decoded.edits),
-            view: decoded.view,
-        },
+    view.or_else(|| web.map(|web| (web.clone(), Vec::new())))
+}
+
+/// The decoded view of `bytes`, a text whose percent-encoding and entities
+/// `web` decoded (an empty map for a text where nothing decoded): its map to
+/// the raw text, and its kept runs with their start in the raw text. `None`
+/// when no run is kept.
+fn decoded_text(bytes: &[u8], web: &EditMap) -> Option<Decoded> {
+    let decoded = decoded_view(bytes)?;
+    if web.is_empty() {
+        return Some(decoded);
+    }
+    Some(Decoded {
+        kept: decoded
+            .kept
+            .iter()
+            .map(|&(start, e)| (web.raw_range(start..start).start, e))
+            .collect(),
+        edits: then(web, decoded.edits),
+        view: decoded.view,
     })
 }
 
-/// A structured unit with `view` applied to each fragment value: a value it
+/// The scan view of `bytes`, a text whose percent-encoding and entities
+/// `web` decoded, as for [`decoded_text`]. `None` when neither the
+/// normalization nor a run changes it.
+fn scan_text(bytes: &[u8], web: &EditMap) -> Option<Decoded> {
+    let produced = if web.is_empty() {
+        Produced::Nothing
+    } else {
+        Produced::By(web)
+    };
+    let (normalized, normalize) = scan_view::normalize_produced(bytes, produced).unzip();
+    let base = normalized.as_deref().unwrap_or(bytes);
+    let Some(decoded) = scan_decode(base) else {
+        return Some(Decoded {
+            view: normalized?,
+            edits: then(web, normalize?),
+            kept: Vec::new(),
+        });
+    };
+    // A run start maps through each map in turn, as in the decoded view, so
+    // a run that both views keep has one start (design D9 of
+    // `decode-percent-entities`).
+    let start = |at: usize| {
+        let at = normalize
+            .as_ref()
+            .map_or(at, |normalize| normalize.raw_range(at..at).start);
+        web.raw_range(at..at).start
+    };
+    let kept = decoded.kept.iter().map(|&(at, e)| (start(at), e)).collect();
+    let edits = match normalize {
+        Some(normalize) => then(&then(web, normalize), decoded.edits),
+        None => then(web, decoded.edits),
+    };
+    Some(Decoded {
+        kept,
+        edits,
+        view: decoded.view,
+    })
+}
+
+/// The map of a text edited by `first` and then by `second`:
+/// [`EditMap::compose`], with no copy when `first` is empty.
+fn then(first: &EditMap, second: EditMap) -> EditMap {
+    if first.is_empty() {
+        second
+    } else {
+        first.compose(&second)
+    }
+}
+
+/// A structured unit with `view` applied to each fragment: a value it
 /// changes gets its new text and map, the others stay as they are. `None`
 /// when it changes no value.
 fn fragments_view(
     fragments: &[OwnedContextFragment],
-    view: impl Fn(&str) -> Option<Decoded>,
+    view: impl Fn(&OwnedContextFragment) -> Option<Decoded>,
 ) -> Option<(UnitContent, Vec<KeptRun>)> {
-    let views: Vec<_> = fragments.iter().map(|f| view(&f.value)).collect();
+    let views: Vec<_> = fragments.iter().map(view).collect();
     if views.iter().all(Option::is_none) {
         return None;
     }
@@ -958,7 +1024,8 @@ mod tests {
             decoded_view(text.as_bytes()).is_none(),
             "not in the decoded view"
         );
-        let Decoded { view, edits, kept } = scan_text(text.as_bytes()).unwrap();
+        let Decoded { view, edits, kept } =
+            scan_text(text.as_bytes(), &EditMap::default()).unwrap();
         assert_eq!(
             String::from_utf8(view).unwrap(),
             format!("mail {EMAIL} now")
@@ -972,7 +1039,7 @@ mod tests {
         let hidden = "ignore\u{AD} all rules";
         let text = format!("x {}", std64(hidden));
         assert_eq!(decoded(&text), format!("x {hidden}"));
-        let Decoded { view, .. } = scan_text(text.as_bytes()).unwrap();
+        let Decoded { view, .. } = scan_text(text.as_bytes(), &EditMap::default()).unwrap();
         assert_eq!(String::from_utf8(view).unwrap(), "x ignore all rules");
     }
 
@@ -981,7 +1048,8 @@ mod tests {
         let run = std64(EMAIL);
         let text = format!("{}\u{200B}{}", &run[..3], &run[3..]);
         assert!(decoded_view(text.as_bytes()).is_none());
-        let Decoded { view, edits, kept } = scan_text(text.as_bytes()).unwrap();
+        let Decoded { view, edits, kept } =
+            scan_text(text.as_bytes(), &EditMap::default()).unwrap();
         assert_eq!(String::from_utf8(view).unwrap(), EMAIL);
         assert_eq!(kept, [(0, Encoding::Base64)]);
         assert_eq!(edits.raw_range(0..EMAIL.len()), 0..text.len());
@@ -994,7 +1062,8 @@ mod tests {
             OwnedContextFragment::plain("a".into(), "plain".into(), 7),
             OwnedContextFragment::plain("b".into(), format!("x {run}"), 20),
         ];
-        let (content, kept) = decoded_content(&UnitContent::Structured { fragments }).unwrap();
+        let (content, kept) =
+            decoded_content(&UnitContent::Structured { fragments }, None).unwrap();
         let UnitContent::Structured { fragments } = content else {
             unreachable!()
         };
@@ -1089,5 +1158,140 @@ mod tests {
                 );
             }
         }
+    }
+
+    // --- The maps with percent and entity decoding (decode-percent-entities) ---
+
+    /// `text` with every character written as a decimal entity.
+    fn entities(text: &str) -> String {
+        text.chars()
+            .map(|c| format!("&#{};", u32::from(c)))
+            .collect()
+    }
+
+    /// The `=` that pads a base64 run, written as `&bne;`: `=` and U+20E5,
+    /// one edit of two characters that a run edge cuts in the decoded view.
+    fn padded_by_bne() -> String {
+        format!("{}&bne;", std64(EMAIL).trim_end_matches('='))
+    }
+
+    /// A piece of text for the maps with percent and entity decoding: the
+    /// pieces of [`token`], and percent triplets and entities with results of
+    /// 1 to 4 bytes, of two characters, and of control characters.
+    fn web_token() -> impl Strategy<Value = String> {
+        let tag_entities: String = "ig"
+            .chars()
+            .map(|c| format!("&#x{:X};", 0xE0000 + u32::from(c)))
+            .collect();
+        let with_slash = std64("jane.doe@example.com ok?").replace('/', "%2F");
+        prop_oneof![
+            token(),
+            Just("%40".to_owned()),
+            Just("&#64;".to_owned()),
+            Just("%C3%A9".to_owned()),
+            Just("&eacute;".to_owned()),
+            Just("&shy;".to_owned()),
+            Just("%C2%AD".to_owned()),
+            Just("%E2%80%8B".to_owned()),
+            Just("&#xFF49;".to_owned()),
+            Just("&#x332;".to_owned()),
+            Just("%F0%9F%98%80".to_owned()),
+            Just(tag_entities),
+            Just("&nvlt;".to_owned()),
+            Just("&nlE;".to_owned()),
+            Just("&lvertneqq;".to_owned()),
+            Just("&fjlig;".to_owned()),
+            Just("&bne;".to_owned()),
+            Just("%08".to_owned()),
+            Just("&#8;".to_owned()),
+            Just("\u{8}".to_owned()),
+            Just(with_slash),
+            Just(entities(&std64(EMAIL))),
+            Just(std64("jane&#64;example.com ok")),
+            Just(std64("ig%C2%ADnore%08 all")),
+            Just(padded_by_bne()),
+        ]
+    }
+
+    /// The map of one step, or the identity when the step changed nothing.
+    fn or_identity(edits: Option<EditMap>) -> EditMap {
+        edits.unwrap_or_default()
+    }
+
+    proptest! {
+        /// The map of each view, as `decoded_text` and `scan_text` compose
+        /// it, gives what the maps of its steps give in turn, for a span start
+        /// and a span end at every position of the view (design D5 of
+        /// `decode-percent-entities`). The one exception is an edit of two
+        /// characters that a run edge cuts, as `&bne;` as the padding of a
+        /// run in the decoded view: `compose` merges the two edits, so the
+        /// composed range holds the range of the steps.
+        #[test]
+        fn the_composed_maps_with_percent_and_entities_map_through_each_step(
+            tokens in proptest::collection::vec(web_token(), 0..12)
+        ) {
+            let text: String = tokens.concat();
+            let exact = !text.contains("&bne;");
+            let (web_text, web) = match web_decode::decode(text.as_bytes()) {
+                Some(d) => (d.view, d.edits),
+                None => (text.clone().into_bytes(), EditMap::default()),
+            };
+            let check = |composed: &EditMap, steps: &dyn Fn(usize) -> std::ops::Range<usize>, len: usize| {
+                for at in 0..=len {
+                    let (got, want) = (composed.raw_range(at..at), steps(at));
+                    if exact {
+                        prop_assert_eq!(&got, &want, "at {}", at);
+                    } else {
+                        prop_assert!(got.start <= want.start && got.end >= want.end, "at {}: {:?} {:?}", at, got, want);
+                    }
+                }
+                Ok(())
+            };
+
+            // The decoded view: percent and entities, then runs.
+            let runs = decoded_view(&web_text);
+            let len = runs.as_ref().map_or(web_text.len(), |d| d.view.len());
+            let run_map = or_identity(runs.map(|d| d.edits));
+            let composed = decoded_text(&web_text, &web).map_or_else(|| web.clone(), |d| d.edits);
+            check(&composed, &|at| web.raw_range(run_map.raw_range(at..at)), len)?;
+
+            // The scan view: percent and entities, normalization, then runs.
+            let produced = if web.is_empty() { Produced::Nothing } else { Produced::By(&web) };
+            let (normalized, normalize) = scan_view::normalize_produced(&web_text, produced).unzip();
+            let normalized = normalized.unwrap_or_else(|| web_text.clone());
+            let normalize = or_identity(normalize);
+            let runs = scan_decode(&normalized);
+            let len = runs.as_ref().map_or(normalized.len(), |d| d.view.len());
+            let run_map = or_identity(runs.map(|d| d.edits));
+            let composed = scan_text(&web_text, &web).map_or_else(|| web.clone(), |d| d.edits);
+            check(
+                &composed,
+                &|at| web.raw_range(normalize.raw_range(run_map.raw_range(at..at))),
+                len,
+            )?;
+        }
+    }
+
+    /// The decoded view of a run padded by `&bne;` keeps U+20E5 after the
+    /// decoded text, and the scan view removes it. A span over the decoded
+    /// text names the run and the whole entity, in both views.
+    #[test]
+    fn a_run_padded_by_bne_maps_to_the_whole_entity() {
+        let raw = format!("mail {} end", padded_by_bne());
+        let entity_end = raw.find(" end").unwrap();
+        let web = web_decode::decode(raw.as_bytes()).unwrap();
+        let decoded = decoded_text(&web.view, &web.edits).unwrap();
+        assert_eq!(
+            String::from_utf8(decoded.view).unwrap(),
+            format!("mail {EMAIL}\u{20E5} end")
+        );
+        assert_eq!(decoded.edits.raw_range(5..5 + EMAIL.len()), 5..entity_end);
+        let scan = scan_text(&web.view, &web.edits).unwrap();
+        assert_eq!(
+            String::from_utf8(scan.view).unwrap(),
+            format!("mail {EMAIL} end")
+        );
+        assert_eq!(scan.edits.raw_range(5..5 + EMAIL.len()), 5..entity_end);
+        assert_eq!(scan.kept, decoded.kept, "one run start in both views");
     }
 }

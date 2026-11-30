@@ -14,9 +14,10 @@
 //!   presentation, a keycap, or a CJK ideographic variant.
 //!
 //! Its interest is fixed in code to every unit kind of a request, and it reads
-//! the decoded view, never the scan view: the raw text with its kept base64
-//! and hex runs decoded, so it also finds tag characters and selectors written
-//! inside such a run. `detect` runs inline, with no worker
+//! the decoded view, never the scan view: the raw text with the
+//! percent-encoding and HTML entities of a body decoded, then its kept base64
+//! and hex runs, so it also finds tag characters and selectors written that
+//! way. `detect` runs inline, with no worker
 //! thread: it is one linear-time scan per unit, and a unit with neither lead
 //! byte of a tag or a selector is passed over at the byte level.
 

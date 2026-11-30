@@ -55,10 +55,11 @@ appear in a log line, a metric, or an answer.
 The guard scans every unit of a request: the body, the URL path, the query string, and
 each header value that the route names. It reads the
 [decoded view](README.md#encoded-runs-and-the-decoded-view), never the scan view: the raw
-text with the base64 and hex runs of a body decoded. So it also finds tags and selectors
-that are written inside a base64 or hex run of a body. A run in the URL path, the query
-string, or a header value is not decoded. In a JSON, CSV, or TSV body it reads each value
-on its own, after JSON escapes are decoded, so a tag written as `󠁩` is found. It
+text with the percent-encoding, HTML entities, and base64 and hex runs of a body decoded.
+So it also finds tags and selectors that a body writes as HTML entities, such as
+`&#xE0069;`, as percent-encoding, or inside a base64 or hex run. In the URL path, the
+query string, or a header value, nothing of this is decoded. In a JSON, CSV, or TSV body
+it reads each value on its own, after JSON escapes are decoded, so a tag written as `󠁩` is found. It
 does not read keys or column names.
 
 | Entry point | Scanned |

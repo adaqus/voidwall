@@ -484,8 +484,8 @@ mod tests {
     )]
     #[test_case(
         r"EMP-\d{6}", &[],
-        "id", "EMP%2D123456", "EMP%2D123456"
-        ; "url-encoded value spans the original bytes"
+        "id", "EMP-\u{200B}123456", "EMP-\u{200B}123456"
+        ; "zero-width value spans the original bytes"
     )]
     fn structured_detects(
         pattern: &str,
@@ -518,6 +518,19 @@ mod tests {
         let matches = det.mark_piis_structured(&[ContextFragment {
             context,
             value,
+            offset: 0,
+        }]);
+        assert!(matches.is_empty(), "{matches:?}");
+    }
+
+    #[test]
+    fn structured_reads_url_encoded_value_as_raw_text() {
+        // The detector does not decode percent-encoding; the proxy decodes it
+        // in a body before the scanner runs.
+        let det = make_detector("LBL", r"EMP-\d{6}", &[], Country::International);
+        let matches = det.mark_piis_structured(&[ContextFragment {
+            context: "id",
+            value: "EMP%2D123456",
             offset: 0,
         }]);
         assert!(matches.is_empty(), "{matches:?}");

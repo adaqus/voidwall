@@ -925,7 +925,6 @@ mod tests {
     #[test_case("SSN: 123\u{200B}-45-6789", PiiKind::UsSsn, "123\u{200B}-45-6789" ; "ssn zwsp stripped before matching")]
     #[test_case("card: 4111\u{200B}1111\u{200B}1111\u{200B}1111", PiiKind::CreditCard, "4111\u{200B}1111\u{200B}1111\u{200B}1111" ; "credit card zwsp stripped before matching")]
     #[test_case("contact us at user@example.com for info", PiiKind::Email, "user@example.com" ; "email basic")]
-    #[test_case("SSN: 123%2D45%2D6789", PiiKind::UsSsn, "123%2D45%2D6789" ; "ssn percent encoded")]
     #[test_case("SSN: 123-45-6789", PiiKind::UsSsn, "123-45-6789" ; "ssn")]
     #[test_case("SSN: 078.05.1120", PiiKind::UsSsn, "078.05.1120" ; "ssn dot separators")]
     #[test_case("SSN: 078 05 1120", PiiKind::UsSsn, "078 05 1120" ; "ssn space separators")]
@@ -1208,6 +1207,8 @@ mod tests {
     #[test_case("call +999 12345678 today", PiiKind::InternationalPhoneNumber ; "intl phone reserved 999")]
     #[test_case("please walk down the road slowly", PiiKind::UsGbCaAuNzIeZaStreet ; "street lowercase prose no cap")]
     #[test_case("we went the long way home", PiiKind::UsGbCaAuNzIeZaStreet ; "street excluded suffix way")]
+    // Percent-encoding is not decoded here; the proxy decodes it in a body.
+    #[test_case("SSN: 123%2D45%2D6789", PiiKind::UsSsn ; "ssn percent encoded is read as raw text")]
     fn rejects_invalid_pii(input: &str, kind: PiiKind) {
         let detector = &*DETECTOR;
         let matches = detector.mark_piis(input);
@@ -1232,29 +1233,9 @@ mod tests {
     #[test_case("user@my-company.co.uk", "user@my-company.co.uk" ; "hyphenated domain")]
     #[test_case("user@xn--nxasmq6b.com", "user@xn--nxasmq6b.com" ; "punycode domain")]
     #[test_case("user@xn--80akhbyknj4f.xn--p1ai", "user@xn--80akhbyknj4f.xn--p1ai" ; "punycode domain cyrillic")]
-    #[test_case("user%40example.com", "user%40example.com" ; "url encoded at sign")]
-    #[test_case("first.last%40domain.org", "first.last%40domain.org" ; "url encoded with dots")]
-    #[test_case("user&#64;example.com", "user&#64;example.com" ; "html decimal entity at sign")]
-    #[test_case("user&#x40;example.com", "user&#x40;example.com" ; "html hex entity at sign")]
-    #[test_case("user&#X40;example.com", "user&#X40;example.com" ; "html hex entity uppercase at sign")]
-    #[test_case("user&commat;example.com", "user&commat;example.com" ; "html named entity at sign")]
-    // URL-encoded local part
+    // A raw `%` is allowed in the local part, so these match as raw text.
     #[test_case("user%2Btag@example.com", "user%2Btag@example.com" ; "url encoded plus in local part")]
     #[test_case("user%2Ename@example.com", "user%2Ename@example.com" ; "url encoded dot in local part")]
-    // URL-encoded host part
-    #[test_case("user@example%2Ecom", "user@example%2Ecom" ; "url encoded dot in host")]
-    #[test_case("user@sub%2Edomain%2Ecom", "user@sub%2Edomain%2Ecom" ; "url encoded multiple dots in host")]
-    // Fully URL-encoded email
-    #[test_case("user%2Btag%40example%2Ecom", "user%2Btag%40example%2Ecom" ; "fully url encoded email")]
-    // HTML entities in local part
-    #[test_case("user&#43;tag@example.com", "user&#43;tag@example.com" ; "html decimal entity plus in local part")]
-    #[test_case("user&#x2B;tag@example.com", "user&#x2B;tag@example.com" ; "html hex entity plus in local part")]
-    // HTML entities in host part
-    #[test_case("user@example&#46;com", "user@example&#46;com" ; "html decimal entity dot in host")]
-    #[test_case("user@example&#x2E;com", "user@example&#x2E;com" ; "html hex entity dot in host")]
-    #[test_case("user@example&period;com", "user@example&period;com" ; "html named entity dot in host")]
-    // Fully HTML-encoded email
-    #[test_case("user&#43;tag&#64;example&#46;com", "user&#43;tag&#64;example&#46;com" ; "fully html encoded email")]
     fn detects_email_variant(input: &str, expected_span: &str) {
         let detector = &*DETECTOR;
         let matches: Vec<_> = detector
@@ -1264,6 +1245,38 @@ mod tests {
             .collect();
         assert_eq!(matches.len(), 1, "expected 1 email in: {input}");
         assert_eq!(&input[matches[0].start..matches[0].end], expected_span);
+    }
+
+    // The detector reads the raw text: it does not decode percent-encoding or
+    // HTML entities. The proxy decodes them in a body before the scanner runs.
+    #[test_case("user%40example.com", None ; "url encoded at sign")]
+    #[test_case("first.last%40domain.org", None ; "url encoded with dots")]
+    #[test_case("user&#64;example.com", None ; "html decimal entity at sign")]
+    #[test_case("user&#x40;example.com", None ; "html hex entity at sign")]
+    #[test_case("user&#X40;example.com", None ; "html hex entity uppercase at sign")]
+    #[test_case("user&commat;example.com", None ; "html named entity at sign")]
+    #[test_case("user@example%2Ecom", None ; "url encoded dot in host")]
+    #[test_case("user@sub%2Edomain%2Ecom", None ; "url encoded multiple dots in host")]
+    #[test_case("user%2Btag%40example%2Ecom", None ; "fully url encoded email")]
+    #[test_case("user&#43;tag@example.com", Some("tag@example.com") ; "html decimal entity plus in local part")]
+    #[test_case("user&#x2B;tag@example.com", Some("tag@example.com") ; "html hex entity plus in local part")]
+    #[test_case("user@example&#46;com", None ; "html decimal entity dot in host")]
+    #[test_case("user@example&#x2E;com", None ; "html hex entity dot in host")]
+    #[test_case("user@example&period;com", None ; "html named entity dot in host")]
+    #[test_case("user&#43;tag&#64;example&#46;com", None ; "fully html encoded email")]
+    fn encoded_email_is_read_as_raw_text(input: &str, expected_span: Option<&str>) {
+        let detector = &*DETECTOR;
+        let spans: Vec<_> = detector
+            .mark_piis(input)
+            .into_iter()
+            .filter(|m| m.kind == PiiKind::Email)
+            .map(|m| &input[m.start..m.end])
+            .collect();
+        assert_eq!(
+            spans,
+            expected_span.into_iter().collect::<Vec<_>>(),
+            "in: {input}"
+        );
     }
 
     #[test]

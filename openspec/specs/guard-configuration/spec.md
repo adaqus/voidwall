@@ -551,8 +551,9 @@ In the request direction, when the guard reads the scan view (`scan_view`, see "
 chooses the scan view or the decoded view"), the bytes of a plain-text unit and the values
 of a fragment SHALL be those of the scan view that the `hidden-unicode-normalization`
 capability builds. Otherwise they SHALL be those of the decoded view that the
-`encoded-content-decoding` capability builds. In the response direction they SHALL be the
-raw text.
+`encoded-content-decoding` capability builds. In the response direction they SHALL be
+those of the decoded view of a response that the `encoded-content-decoding` capability
+builds: the raw text, with the percent-encoding and the HTML entities of a body decoded.
 
 The span of a `token_classifier` finding SHALL name the unit's bytes:
 - in a plain-text unit, the byte range the span's characters were decoded from; a
@@ -562,8 +563,9 @@ The span of a `token_classifier` finding SHALL name the unit's bytes:
   sequence maps to the whole sequence.
 
 When the guard reads the scan view, the span SHALL name bytes of the raw unit, by the
-span rule of `hidden-unicode-normalization`. When it reads the decoded view, the span
-SHALL name bytes of the raw unit, by the span rule of `encoded-content-decoding`.
+span rule of `hidden-unicode-normalization`. When it reads the decoded view, of a request
+or of a response, the span SHALL name bytes of the raw unit, by the span rule of
+`encoded-content-decoding`.
 
 The newline that joins two fragments SHALL be a boundary no span crosses: words on its two
 sides SHALL NOT merge.
@@ -614,7 +616,8 @@ sides SHALL NOT merge.
 
 - **WHEN** a response body holds a name with a soft hyphen between two of its letters,
   and a `token_classifier` guard sets no `scan_view`
-- **THEN** the guard scores the raw text, with the soft hyphen in it
+- **THEN** the guard scores the decoded view of the response, which is not normalized, with
+  the soft hyphen in it
 
 #### Scenario: A span after an invalid byte
 
@@ -645,6 +648,13 @@ sides SHALL NOT merge.
 
 - **WHEN** one JSON string ends with a name and the next JSON string starts with a name
 - **THEN** the guard reports two spans, one inside each value
+
+#### Scenario: A name written with an entity in a response
+
+- **WHEN** a response body holds a name whose first letter is written as a numeric
+  entity, and a `token_classifier` guard sets no `scan_view`
+- **THEN** the guard scores the text with the letter decoded and reports the name, and the
+  finding's span starts at the `&` of the entity
 
 ### Requirement: A model guard runs on its own worker threads
 
@@ -809,7 +819,9 @@ The defaults SHALL be:
 - `true` for a model guard with `adapter = "token_classifier"`;
 - `false` for a model guard with `adapter = "text_classifier"`.
 
-`scan_view` SHALL change only what the guard reads in the request direction. It SHALL NOT
+`scan_view` SHALL change only what the guard reads in the request direction. In the
+response direction every guard SHALL read the decoded view of a response that the
+`encoded-content-decoding` capability builds, whatever its `scan_view`. It SHALL NOT
 change the guard's directions, its surface, or how its findings block. A value that is not
 a boolean SHALL fail the schema. The `hidden_context` and `invisible_text` sections SHALL
 NOT accept `scan_view`.
@@ -846,7 +858,14 @@ NOT accept `scan_view`.
 
 - **WHEN** `[builtin_guards.pii]` sets `scan_view = true`, and a response body holds an
   IBAN placeholder with a soft hyphen between two digits
-- **THEN** the guard reads the raw text of the response and reports no IBAN
+- **THEN** the guard reads the decoded view of the response, which is not normalized, and
+  reports no IBAN
+
+#### Scenario: The pii guard reads entities decoded in a response
+
+- **WHEN** `[builtin_guards.pii]` sets `scan_view = true`, or `scan_view = false`, and a
+  response body holds an email placeholder with its `@` written as `&#64;`
+- **THEN** the guard reports the email kind
 
 #### Scenario: The hidden context guard sets scan_view
 

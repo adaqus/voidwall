@@ -59,6 +59,8 @@ regex = "1"
 # The longest possible match of a hidden context marker, for the hold-back bound.
 regex-syntax = "0.8"
 percent-encoding = "2"
+# The search for `%` and `&` in a body (percent and entity decoding).
+memchr = "2.8"
 
 # OpenAPI spec generation
 utoipa = "6"

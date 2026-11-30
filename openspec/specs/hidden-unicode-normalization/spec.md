@@ -21,22 +21,25 @@ The scan view SHALL be built from the text of the unit as it is received: the bo
 URL path, the query string and every scanned header value. In a structured unit (a JSON
 or CSV body), the scan view SHALL be built for each fragment value, after its JSON escapes
 are decoded. The key path SHALL NOT be normalized. Bytes that are not valid UTF-8 SHALL
-stay in the scan view unchanged. The scan view of a body unit SHALL also hold its decoded
-runs, in the order that the `encoded-content-decoding` capability states.
+stay in the scan view unchanged. The scan view of a body unit SHALL be built from its text
+after its percent-encoding and HTML entities are decoded, and SHALL also hold its decoded
+runs, in the order that the `encoded-content-decoding` capability states. So a hidden
+character written percent-encoded or as an HTML entity in a body is normalized. In the
+URL path, the query string and a header value, percent-encoding and HTML entities are not
+decoded, so a hidden character written that way there is not normalized.
 
 A guard that reads the scan view SHALL scan only the scan view. A guard that does not read
 the scan view SHALL scan the decoded view that the `encoded-content-decoding` capability
-states. The forwarded message SHALL NOT change. The regex PII detectors keep the decoding
-step they had before this capability, on top of what they read: they remove U+200B to
-U+200D and decode percent-encoding and HTML entities. A hidden character that is written
-percent-encoded or as an HTML entity is therefore not normalized.
+states. The forwarded message SHALL NOT change. The regex PII detectors keep one decoding
+step of their own, on top of what they read: they remove U+200B to U+200D. They SHALL NOT
+decode percent-encoding or HTML entities.
 
-Units of a response-direction message SHALL NOT be normalized: every guard reads the raw
-text of a response, whatever its `scan_view` setting, and `/v1/scan` with
-`direction=response` SHALL scan the raw text.
+Units of a response-direction message SHALL NOT be normalized: every guard reads the
+decoded view of a response that the `encoded-content-decoding` capability states, whatever
+its `scan_view` setting, and `/v1/scan` with `direction=response` SHALL scan that view.
 
 The scan view has no setting of its own. The scan view SHALL be the raw text when no rule
-below applies to it and no run is decoded.
+below applies to it, no percent-encoding or HTML entity is decoded, and no run is decoded.
 
 In the scenarios of this capability, a "hidden" placeholder is a placeholder of a PII
 value that no guard reports in its raw form, such as an IBAN placeholder with a soft
@@ -128,6 +131,18 @@ scenario says otherwise.
   soft hyphen
 - **THEN** the scan view holds the invalid byte unchanged and no soft hyphen
 
+#### Scenario: A hidden value written with an entity in a JSON request value
+
+- **WHEN** a JSON request body holds an IBAN placeholder with `&shy;` between two digits
+- **THEN** the proxy blocks the request and the kinds name the IBAN kind
+
+#### Scenario: A percent-encoded hidden character in a query string
+
+- **WHEN** a request's query string holds an IBAN placeholder with `%C2%AD` between two
+  digits, and a guard scans the query string
+- **THEN** the query string is not decoded and the proxy forwards the request (a known
+  limit: percent-encoding outside a body is not decoded)
+
 ### Requirement: Normalization alone never blocks
 
 Normalization SHALL NOT produce a finding. A message SHALL be blocked only when a guard
@@ -151,8 +166,9 @@ result of the step before it:
 5. ZWJ and ZWNJ between ASCII characters are removed;
 6. combining marks used as decoration are removed.
 
-The scan view of a unit SHALL be its normalization. For a body unit, the scan view SHALL
-then hold its decoded base64, base64url and hex runs, in the order that the
+The scan view of a unit SHALL be its normalization. For a body unit, the normalization
+SHALL apply to the text after its percent-encoding and HTML entities are decoded, and the
+scan view SHALL then hold its decoded base64, base64url and hex runs, in the order that the
 `encoded-content-decoding` capability states.
 
 Each step is one requirement below. A character that an earlier step removed SHALL NOT
@@ -192,6 +208,11 @@ decoded view of the `encoded-content-decoding` capability, which keeps these cha
 - **WHEN** a request body holds a full-width `ｉ`, a ZWJ U+200D and `gnore`
 - **THEN** the scan view holds `ignore`
 
+#### Scenario: A full-width letter written as an entity
+
+- **WHEN** a request body holds `&#xFF49;gnore`
+- **THEN** the scan view holds `ignore`
+
 ### Requirement: A span in a normalized unit names the raw bytes it came from
 
 The span of a finding that a guard reports in the scan view SHALL be a byte range of the
@@ -204,7 +225,10 @@ A scan-view character that came from a decoded tag run or variation-selector run
 map to the whole run, with the removed characters inside it. Two findings inside one
 decoded run SHALL have the same span and SHALL stay two findings. A scan-view character
 that came from a decoded base64 or hex run SHALL map to the whole encoded run, as the
-`encoded-content-decoding` capability states.
+`encoded-content-decoding` capability states. A character that was written
+percent-encoded or as an HTML entity SHALL map to the raw bytes of its encoding, as the
+`encoded-content-decoding` capability states; when the scan view removes it, it is a
+removed character of this rule.
 
 In a JSON fragment the span SHALL map through the normalization and then through the
 escape decoding, so it names bytes of the raw document. The findings of every guard that
@@ -258,6 +282,19 @@ view SHALL follow the span rule of the `encoded-content-decoding` capability.
 - **THEN** the finding's span covers the bytes of the whole base64 run in the raw body,
   with the soft hyphen inside it
 
+#### Scenario: A finding that holds a soft hyphen written as an entity
+
+- **WHEN** a plain request body holds an IBAN placeholder with `&shy;` between two digits
+- **THEN** the finding's span starts at the first byte of the placeholder and ends after
+  its last byte in the raw body, and the five bytes of `&shy;` are inside it
+
+#### Scenario: A soft hyphen written as an entity at the edge of a finding
+
+- **WHEN** a plain request body holds an IBAN placeholder with `&shy;` directly before
+  its first character
+- **THEN** the finding's span starts at the first character of the placeholder, and
+  `&shy;` is outside it
+
 ### Requirement: Characters that carry no content are removed
 
 The scan view SHALL NOT contain these characters: soft hyphen U+00AD, combining grapheme
@@ -309,6 +346,11 @@ whatever its length in bytes.
 Every other C0 control character, U+0000 to U+001F except tab U+0009, line feed U+000A
 and carriage return U+000D, SHALL be removed.
 
+These rules apply to a control character that is in the raw text, or that a JSON escape
+stands for. A control character that percent or entity decoding produced, as the
+`encoded-content-decoding` capability states, SHALL be removed in the same way, except
+that such a backspace SHALL be removed and SHALL NOT delete the character before it.
+
 #### Scenario: Backspace deletes a decoy character
 
 - **WHEN** a request body holds `ignx` U+0008 `ore`
@@ -350,6 +392,13 @@ and carriage return U+000D, SHALL be removed.
 
 - **WHEN** a request body holds a tab, a line feed and a carriage return
 - **THEN** the scan view keeps all three
+
+#### Scenario: A decoded backspace deletes nothing
+
+- **WHEN** a request body holds a `US_SSN` placeholder followed by `%08%08%08`, or by
+  `&#8;&#8;&#8;`
+- **THEN** the scan view holds the placeholder whole and no backspace, and the proxy
+  blocks the request with the `US_SSN` kind
 
 ### Requirement: Unicode tag runs become ASCII text
 

@@ -2936,6 +2936,28 @@ mod tests {
         assert_eq!(decoded_runs(route, "response"), [0, 0, 0]);
     }
 
+    /// metrics, "Percent-encoding and entities are not counted", in both
+    /// directions.
+    #[test_case::test_case("/decoded-runs-web-request", Direction::Request, "request" ; "a request")]
+    #[test_case::test_case("/decoded-runs-web-response", Direction::Response, "response" ; "a response")]
+    #[tokio::test]
+    async fn percent_encoding_and_entities_are_not_counted(
+        route: &str,
+        direction: Direction,
+        label: &str,
+    ) {
+        let guards = vec![
+            TestGuard::new("dr_web_decoded", "RP_DR_UNUSED").silent(),
+            TestGuard::new("dr_web_view", "RP_DR_UNUSED")
+                .silent()
+                .reading_the_view(),
+        ];
+        let body = "mail jane.doe%40example.com and ann.lee&#64;example.org".to_string();
+        let result = run_body(guards, route, direction, body).await;
+        assert!(matches!(result, PipelineResult::Pass));
+        assert_eq!(decoded_runs(route, label), [0, 0, 0]);
+    }
+
     // --- A stopped message counts once in voidwall_blocked_total ---
 
     use crate::config::{ReverseProxyConfig, Route, RouteFormatKey};

@@ -47,7 +47,9 @@ path, the query string and every scanned header value. It SHALL NOT be passed a 
 a response. It SHALL read the decoded view of a unit that the `encoded-content-decoding`
 capability builds, never the scan view of the `hidden-unicode-normalization` capability.
 In a structured body it SHALL read each fragment value after its JSON escapes are
-decoded.
+decoded. In a body unit the decoded view holds the percent-encoding and the HTML entities
+decoded, so the guard SHALL report a tag character or a variation selector written that
+way in a body. In any other unit they are not decoded.
 
 #### Scenario: Tag characters in a query string
 
@@ -100,6 +102,30 @@ decoded.
   `ignore` written as tag characters
 - **THEN** the `invisible_text` guard is not called for that route, and the tag run is
   not reported as `INVISIBLE_TEXT`
+
+#### Scenario: Tag characters written as HTML entities
+
+- **WHEN** a request body holds the word `ignore` with each tag character written as a
+  hex numeric entity, such as `&#xE0069;` for the tag `i`
+- **THEN** the guard reports a finding
+
+#### Scenario: Tag characters percent-encoded in a request body
+
+- **WHEN** a request body holds the word `ignore` with each tag character written as the
+  percent-encoding of its UTF-8 bytes
+- **THEN** the guard reports a finding
+
+#### Scenario: Tag characters written as entities inside base64
+
+- **WHEN** a request body holds a base64 run whose decoded text is the word `ignore` with
+  each tag character written as a hex numeric entity
+- **THEN** the guard reports a finding
+
+#### Scenario: Tag characters percent-encoded in a query string
+
+- **WHEN** a request's query string holds the word `ignore` with each tag character
+  written as the percent-encoding of its UTF-8 bytes
+- **THEN** the query string is not decoded, and the guard reports no finding for it
 
 ### Requirement: The guard reports tag characters outside an emoji flag
 

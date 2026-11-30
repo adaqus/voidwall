@@ -182,14 +182,18 @@ views (§ 4.10).
 4. The handler builds the units — one for the body, one for the URL path, one for the
    query string, one per scanned header — and hands them to the detection engine.
 5. For a request, the engine builds the scan view of the units that a guard reading it
-   selected, and the decoded view of the units that the other guards selected (§ 4.10).
-   It calls every guard whose declared interest matches a selected unit, each with the
-   view it reads, awaits them, maps every span to raw bytes, and merges what they return
-   into one canonically ordered finding set, with the count of decoded runs.
+   selected, and the decoded view of the units that the other guards selected; both
+   start by decoding the percent-encoding and HTML entities of each body unit. For a
+   response, it builds one decoded set, with that decoding of the body units only, and
+   every guard reads it (§ 4.10). It calls every guard whose declared interest matches a
+   selected unit, each with the view it reads, awaits them, maps every span to raw bytes,
+   and merges what they return into one canonically ordered finding set, with the count
+   of decoded runs.
 6. Inside the regex PII guard, a scanner thread runs the detector chain and reduces its
    raw matches with `pii::resolve_overlaps` before returning them as findings. The
-   detectors still apply their own decoding step to what they read: they remove U+200B
-   to U+200D and decode percent-encoding and HTML entities.
+   detectors keep one decoding step of their own on what they read, in both directions:
+   they remove U+200B to U+200D. They do not decode percent-encoding or HTML entities;
+   the engine did that in step 5, for body units only.
 7. A detection counts its kinds, counts the block, and answers 403 with those kind
    names, or 400 in the OpenAI error shape on an `openai-chat` route. Nothing anywhere on this path rewrites a message, with the one header of step 8.
 8. With no detection, the proxy forwards to the upstream unchanged, with one exception:
@@ -549,6 +553,20 @@ every request entry point gets it and a new one cannot forget it. A structured u
 the view of each fragment value after its JSON escapes are decoded; its key paths are
 not normalized. The forwarded message never changes.
 
+An LLM also reads percent-encoding and HTML entities. So, in every body unit of both
+directions, the engine first decodes them (`engine/web_decode.rs`, spec
+`encoded-content-decoding`); call it P. One pass looks for `%` and `&`, and text with
+neither is not copied. A maximal run of `%xx` triplets is decoded when its bytes are
+valid UTF-8, and stays raw otherwise; `+` is not decoded. A numeric entity decodes to
+any Unicode scalar value, and a named entity uses the full WHATWG list, generated into
+`web_decode/entities.rs` by `crates/voidwall/scripts/gen-entities.py`; every entity
+needs its `;`. `&nGt;` and `&nLt;` keep their first character only, so P never makes a
+text longer, and `&nbsp;`, the number 160 and `&hyphen;` keep the ASCII result that the
+old detector step gave them. P decodes one layer: its output is not decoded again. The
+URL path, the query string and header values are not decoded, in either direction; that
+loss is accepted (backlog 1.17). In a structured unit P runs on each fragment value
+after its JSON escapes; the key path is not decoded.
+
 An LLM also reads base64 and hex. So, in a request body, the engine decodes the runs of
 these encodings (spec `encoded-content-decoding`): one pass with a byte table finds the
 maximal runs of the base64 alphabet, a run of 15 or more characters (22 for hex) is
@@ -557,12 +575,23 @@ control character, and 95% or more ASCII, Latin or Common after normalization. A
 JWT-shaped token is not decoded, so the `JWT` kind still matches. One layer is decoded.
 The URL path, the query string, header values and responses are not decoded.
 
-So there are two views. The **decoded view** is the raw text with its kept runs decoded,
-and nothing normalized. The scan view of a body normalizes the raw text, decodes the runs
-of the result, and normalizes each decoded text; so base64 written in full-width or tag
-characters is decoded there only. One keep decision serves both views, and a run that both
-keep counts once in `voidwall_decoded_runs_total`; the engine returns the count in the
-result and the handler writes the metric.
+So a request has two views, and P is the first step of both:
+
+```text
+decoded view: JSON escapes → P → base64/hex runs → P on each kept run's text
+scan view:    JSON escapes → P → normalize → base64/hex runs → P, then normalize, on each kept run's text
+```
+
+The **decoded view** has nothing normalized. The scan view normalizes the P result,
+decodes the runs of that, and normalizes each decoded text; so base64 written in
+full-width or tag characters is decoded there only, and a hidden character written as
+`%C2%AD` or `&shy;` is normalized. P is computed once for a unit that both views need.
+Because P runs before the run search, base64 written with `%2F` or with numeric entities
+is found; the keep test still reads a run's text before P. A C0 control that P produced
+is removed in the scan view, and a backspace that P produced deletes nothing. One keep
+decision serves both views, and a run that both keep counts once in
+`voidwall_decoded_runs_total`; the engine returns the count in the result and the
+handler writes the metric.
 
 Which view a guard reads is its own setting, `scan_view`, answered through
 `Guard::reads_scan_view`. The `pii` guard and a `token_classifier` read the scan view by
@@ -570,30 +599,45 @@ default; a `text_classifier` reads the decoded view by default, because the inje
 model already flags most of the Unicode tricks and also flags benign text that uses them.
 The engine builds each view's unit set beside the raw one only when a planned guard reads
 that view and it changes one of its units, and hands each guard the set it reads. A
-response is never normalized or decoded, and every guard reads its raw text.
+response has one decoded set: each selected body unit with P applied and no other
+change, built only when P changes a unit. Every guard reads it, whatever
+`reads_scan_view` says, because in a response the two views are the same. A response is
+never normalized and gets no base64 or hex run decoded (part 2d, backlog 1.12); its
+header units stay raw. Every response entry point gets it because it lives in
+`Engine::guard`: the reverse proxy, buffered and per stream scan window, `/v1/scan` with
+`direction=response`, and the LiteLLM response side. The `hidden_context` guard decodes
+its markers with P once at startup, so an encoded marker matches the decoded body. Each
+stream scan window is decoded on its own and no open percent run or entity is held back,
+so an encoded value longer than about the hold-back plus one scan step can be released
+in part before it is found (spec `openai-chat-streaming`; the hold-back is part 2e,
+backlog 1.16).
 
 A view unit carries an edit map: a sparse list of edits, the same type as the JSON escape
-map. A kept run is one edit. In the scan view the decode edits sit in normalized
-coordinates, so `EditMap::compose` merges them with the normalize edits into one map at
-build time. `map_spans` maps each finding through the set its guard read: through the
-view's edits and then the escape map. A removed character at the edge of a finding is
-outside its span; a finding inside a decoded tag, selector, base64 or hex run spans the
-whole run. The view is never longer than its
+map. A kept run is one edit. Each character that P decodes is its own edit, so a finding
+names exactly the raw bytes of its characters and not the percent run around it; an
+entity that gives two characters is one edit. The decoded view's map is
+`compose(P, runs)`, and the scan view's is `compose(compose(P, normalize), runs)`, merged
+into one map at build time. P on a kept run's text needs no map, because a character
+inside a run maps to the whole run. `map_spans` maps each finding through the set its
+guard read: through the view's edits and then the escape map. A removed character at the
+edge of a finding is outside its span; a finding inside a decoded tag, selector, base64
+or hex run spans the whole run. The view is never longer than its
 input and the map keeps order, so overlap resolution inside a guard is unaffected; two
 findings inside one run map to the same raw range and stay two.
 
-The regex detectors keep their own decoding step after the view
-(`decode_for_detection`), because `voidwall-eval` uses `voidwall-pii` without the
-engine. A hidden character written as `%C2%AD` or as an entity is therefore decoded after
-the view was built, and stays.
+The regex detectors keep one decoding step of their own after the view
+(`decode_for_detection`): they remove U+200B to U+200D, in both directions; the step
+stays until part 2d. They no longer decode percent-encoding or entities, so
+`voidwall-eval`, which uses `voidwall-pii` without the engine, reads them raw. P is not
+counted in `voidwall_decoded_runs_total`.
 
 The **`invisible_text` guard** covers the guards that read the decoded view. It reports,
 with the kind `INVISIBLE_TEXT`, a request unit that holds a tag character outside an
 emoji flag sequence, or a variation selector that follows no letter, number, punctuation
 mark or symbol. It reads the decoded view itself, so it also finds such characters inside
-a kept base64 or hex run, and it decodes no tag or selector. It shares the flag rule with the view, so the two
-cannot drift apart. Other invisible characters are not reported, because benign
-Persian, emoji and German text use them.
+a kept base64 or hex run, or written with P in a body, and it decodes no tag or selector.
+It shares the flag rule with the view, so the two cannot drift apart. Other invisible
+characters are not reported, because benign Persian, emoji and German text use them.
 
 ---
 

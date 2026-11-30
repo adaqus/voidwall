@@ -162,10 +162,12 @@ pub trait Guard: Send + Sync {
     fn detect<'a>(&'a self, input: GuardInput<'a>) -> DetectFuture<'a>;
 
     /// Whether the guard reads the scan view of a request unit (`true`) or
-    /// its decoded view (`false`): the raw text with its kept base64,
-    /// base64url and hex runs decoded, and no Unicode normalized. The engine
-    /// builds the view and passes it; a guard reports spans in it, and the
-    /// engine maps them to raw bytes. A response is always read as raw text.
+    /// its decoded view (`false`): the raw text with the percent-encoding and
+    /// HTML entities of a body decoded, then its kept base64, base64url and
+    /// hex runs, and no Unicode normalized. The engine builds the view and
+    /// passes it; a guard reports spans in it, and the engine maps them to
+    /// raw bytes. A response is read the same way whatever this returns: each
+    /// body with its percent-encoding and entities decoded and nothing else.
     fn reads_scan_view(&self) -> bool {
         false
     }

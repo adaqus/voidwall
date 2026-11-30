@@ -67,7 +67,7 @@ The regex PII guard. See [guards/pii-regex.md](guards/pii-regex.md).
 | `builtin_guards.pii.surface.query_params` | boolean | `true` | Give the guard the query string. |
 | `builtin_guards.pii.surface.body` | boolean | `true` | Give the guard the body. |
 | `builtin_guards.pii.surface.headers` | boolean | `true` | Give the guard the header values that the route names in `headers`. |
-| `builtin_guards.pii.scan_view` | boolean | `true` | In a request, scan the [scan view](guards/README.md#the-scan-view) (`true`) or the [decoded view](guards/README.md#encoded-runs-and-the-decoded-view) (`false`). A response is always scanned as raw text. |
+| `builtin_guards.pii.scan_view` | boolean | `true` | In a request, scan the [scan view](guards/README.md#the-scan-view) (`true`) or the [decoded view](guards/README.md#encoded-runs-and-the-decoded-view) (`false`). In a response, the guard reads the [response view](guards/README.md#in-a-response) whatever this key says. |
 
 At least one `surface` key must be `true`.
 
@@ -91,7 +91,7 @@ Blocks a response that holds text the user must never see. See
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `builtin_guards.hidden_context.enabled` | boolean | `true` | Turns the guard off without removing its section. |
-| `builtin_guards.hidden_context.markers` | array of strings | `[]` | The text to find, as plain text and without regard to case. At most 64 markers. When the guard is on, it needs at least 1. Each marker must not be empty, must not repeat another marker, and must fit in `stream_holdback_bytes`. |
+| `builtin_guards.hidden_context.markers` | array of strings | `[]` | The text to find, as plain text and without regard to case. At most 64 markers. When the guard is on, it needs at least 1. Each marker must not be empty, must not repeat another marker, and must fit in `stream_holdback_bytes`. Percent-encoding and HTML entities in a marker are decoded at startup. The empty and size checks use the decoded marker, and the repeat check uses the marker as written. |
 
 This guard scans the response body only. It has no `surface` key.
 
@@ -131,7 +131,7 @@ must not be `pii`, `hidden_context`, or `invisible_text`. See [guards/model-guar
 | `guards.<name>.surface.query_params` | boolean | `false` | Give the guard the query string. |
 | `guards.<name>.surface.body` | boolean | `true` | Give the guard the body. |
 | `guards.<name>.surface.headers` | boolean | `false` | Give the guard the header values that the route names in `headers`. |
-| `guards.<name>.scan_view` | boolean | See the description | In a request, score the [scan view](guards/README.md#the-scan-view) (`true`) or the [decoded view](guards/README.md#encoded-runs-and-the-decoded-view) (`false`). Default: `true` for a `token_classifier`, `false` for a `text_classifier`. A response is always scored as raw text. |
+| `guards.<name>.scan_view` | boolean | See the description | In a request, score the [scan view](guards/README.md#the-scan-view) (`true`) or the [decoded view](guards/README.md#encoded-runs-and-the-decoded-view) (`false`). Default: `true` for a `token_classifier`, `false` for a `text_classifier`. In a response, the guard scores the [response view](guards/README.md#in-a-response) whatever this key says. |
 
 A model guard scans only the body by default, because each unit it gets costs one model
 run. At least one `surface` key must be `true`.

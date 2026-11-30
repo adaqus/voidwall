@@ -30,6 +30,7 @@ mod regex_pii;
 mod scan_view;
 pub mod unit;
 mod unit_text;
+pub(crate) mod web_decode;
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -220,8 +221,12 @@ impl Engine {
     /// For a request, a guard that reads the scan view is passed the scan
     /// view of its units (`hidden-unicode-normalization`), and every other
     /// guard their decoded view (`encoded-content-decoding`), instead of their
-    /// raw text. Every span leaves in raw-message coordinates. The result
-    /// counts the encoded runs that a view kept, once each.
+    /// raw text. Both views of a body start with its percent-encoding and
+    /// HTML entities decoded, done once for both. For a response, every guard
+    /// is passed the same units, whatever it reads in a request: each body
+    /// with its percent-encoding and entities decoded and nothing else, and
+    /// the other units raw. Every span leaves in raw-message coordinates. The
+    /// result counts the encoded runs that a request view kept, once each.
     pub async fn guard(
         &self,
         units: Arc<[Unit]>,
@@ -251,19 +256,30 @@ impl Engine {
             })
             .collect();
 
-        // The views exist for a request only. Each is built only when a
-        // planned guard reads it and it changes one of that guard's units.
+        // Percent and entity decoding of each planned body unit, once for
+        // every view that needs it.
+        let web = web_units(&units, &plans);
+        // A request has two views. Each is built only when a planned guard
+        // reads it and it changes one of that guard's units. A response has
+        // one set, read by every guard, built only when the decoding changes
+        // a unit.
         let (decoded, scan, decoded_runs) = match direction {
             Direction::Request => {
-                let decoded = unit_set(&units, &plans, false);
-                let scan = unit_set(&units, &plans, true);
+                let decoded = unit_set(&units, &web, &plans, false);
+                let scan = unit_set(&units, &web, &plans, true);
+                // The sets share the maps they read from it; what only it
+                // holds is not needed while the guards run.
+                drop(web);
                 let runs = count_runs(
                     decoded.as_ref().map_or(&[][..], |(_, kept)| kept),
                     scan.as_ref().map_or(&[][..], |(_, kept)| kept),
                 );
                 (decoded.map(|(set, _)| set), scan.map(|(set, _)| set), runs)
             }
-            Direction::Response => (None, None, DecodedRuns::default()),
+            Direction::Response => {
+                let set = response_set(&units, web);
+                (set.clone(), set, DecodedRuns::default())
+            }
         };
 
         // Fan out. The guard futures mostly await a worker's reply, so the
@@ -339,11 +355,55 @@ impl Engine {
 /// A view's unit set, and every run the view kept, by unit.
 type UnitSet = (Arc<[Unit]>, Vec<(UnitId, decode::KeptRun)>);
 
-/// The units that the guards reading one view are passed (design D2): the
-/// scan view of each unit such a guard selected when `scan` is set, the
-/// decoded view otherwise. With them, every run a view kept, by unit. `None`
-/// when the view changes none of the units, so those guards read the raw
-/// units.
+/// Each unit with its percent-encoding and HTML entities decoded (design D1
+/// and D6 of `decode-percent-entities`): a body unit that a planned guard
+/// selected and that the decoding changes. `None` for every other unit. It is
+/// computed once per unit, whichever views read it.
+fn web_units(units: &[Unit], plans: &[(&dyn Guard, Vec<UnitId>)]) -> Vec<Option<UnitContent>> {
+    let mut wanted = vec![false; units.len()];
+    for (_, selected) in plans {
+        for id in selected {
+            wanted[id.index()] = true;
+        }
+    }
+    units
+        .iter()
+        .zip(wanted)
+        .map(|(unit, wanted)| {
+            (wanted && unit.kind == UnitKind::Body)
+                .then(|| web_decode::decode_content(&unit.content))
+                .flatten()
+        })
+        .collect()
+}
+
+/// The units every guard is passed for a response (design D8 of
+/// `decode-percent-entities`): each unit of `web` in place of its raw unit,
+/// and every other unit raw. `None` when `web` holds no unit, so every guard
+/// reads the raw units. A raw unit is shared with the raw set, as in
+/// [`unit_set`].
+fn response_set(units: &[Unit], web: Vec<Option<UnitContent>>) -> Option<Arc<[Unit]>> {
+    if web.iter().all(Option::is_none) {
+        return None;
+    }
+    Some(
+        units
+            .iter()
+            .zip(web)
+            .map(|(unit, web)| Unit {
+                id: unit.id,
+                kind: unit.kind,
+                content: web.unwrap_or_else(|| unit.content.clone()),
+            })
+            .collect(),
+    )
+}
+
+/// The units that the guards reading one view of a request are passed
+/// (design D2): the scan view of each unit such a guard selected when `scan`
+/// is set, the decoded view otherwise. With them, every run a view kept, by
+/// unit. `None` when the view changes none of the units, so those guards read
+/// the raw units. `web` is [`web_units`].
 ///
 /// Only a body unit is decoded (D9); the other units have a scan view and no
 /// decoded view. A unit the view does not change is shared with the raw set:
@@ -352,6 +412,7 @@ type UnitSet = (Arc<[Unit]>, Vec<(UnitId, decode::KeptRun)>);
 /// no guard reads it here.
 fn unit_set(
     units: &Arc<[Unit]>,
+    web: &[Option<UnitContent>],
     plans: &[(&dyn Guard, Vec<UnitId>)],
     scan: bool,
 ) -> Option<UnitSet> {
@@ -366,9 +427,12 @@ fn unit_set(
     let mut kept = Vec::new();
     let views: Vec<Option<UnitContent>> = units
         .iter()
+        .zip(web)
         .zip(&wanted)
-        .map(|(unit, &wanted)| {
-            let (content, runs) = wanted.then(|| unit_view(unit, scan)).flatten()?;
+        .map(|((unit, web), &wanted)| {
+            let (content, runs) = wanted
+                .then(|| unit_view(unit, web.as_ref(), scan))
+                .flatten()?;
             kept.extend(runs.into_iter().map(|run| (unit.id, run)));
             Some(content)
         })
@@ -393,13 +457,18 @@ fn unit_set(
     Some((set, kept))
 }
 
-/// The scan view (`scan`) or the decoded view of one unit and its kept runs,
-/// or `None` when the view is the raw text.
-fn unit_view(unit: &Unit, scan: bool) -> Option<(UnitContent, Vec<decode::KeptRun>)> {
+/// The scan view (`scan`) or the decoded view of one unit of a request and
+/// its kept runs, or `None` when the view is the raw text. `web` is the unit
+/// with its percent-encoding and entities decoded, if that changes it.
+fn unit_view(
+    unit: &Unit,
+    web: Option<&UnitContent>,
+    scan: bool,
+) -> Option<(UnitContent, Vec<decode::KeptRun>)> {
     match (scan, unit.kind) {
-        (true, UnitKind::Body) => decode::scan_content(&unit.content),
+        (true, UnitKind::Body) => decode::scan_content(&unit.content, web),
         (true, _) => scan_view::view(&unit.content).map(|content| (content, Vec::new())),
-        (false, UnitKind::Body) => decode::decoded_content(&unit.content),
+        (false, UnitKind::Body) => decode::decoded_content(&unit.content, web),
         (false, _) => None,
     }
 }
@@ -1688,6 +1757,15 @@ enabled = true
         assert_eq!(view_probe.texts(), ["ab"]);
     }
 
+    /// The unit set of one view of a request, as [`Engine::guard`] builds it.
+    fn view_set(
+        units: &Arc<[Unit]>,
+        plans: &[(&dyn Guard, Vec<UnitId>)],
+        scan: bool,
+    ) -> Option<UnitSet> {
+        unit_set(units, &web_units(units, plans), plans, scan)
+    }
+
     /// hidden-unicode-normalization, "No guard reads the scan view", and a
     /// request no rule changes: no view unit set is built.
     #[test]
@@ -1696,10 +1774,10 @@ enabled = true
         let view = TestGuard::new("view", "EMAIL").reading_the_view();
         let hidden = plain_body("a\u{AD}b");
         let all = vec![UnitId(0)];
-        assert!(unit_set(&hidden, &[(&raw as &dyn Guard, all.clone())], true).is_none());
+        assert!(view_set(&hidden, &[(&raw as &dyn Guard, all.clone())], true).is_none());
         let clean = plain_body("zażółć \u{1F600}");
-        assert!(unit_set(&clean, &[(&view as &dyn Guard, all.clone())], true).is_none());
-        assert!(unit_set(&hidden, &[(&view as &dyn Guard, all)], true).is_some());
+        assert!(view_set(&clean, &[(&view as &dyn Guard, all.clone())], true).is_none());
+        assert!(view_set(&hidden, &[(&view as &dyn Guard, all)], true).is_some());
     }
 
     /// The plain text of a unit of a set.
@@ -1718,7 +1796,7 @@ enabled = true
         units.push_body(UnitContent::text("a\u{AD}b".into()));
         units.push_query("c\u{AD}d".into());
         let units = units.into_shared();
-        let (set, _) = unit_set(&units, &[(&view as &dyn Guard, vec![UnitId(1)])], true).unwrap();
+        let (set, _) = view_set(&units, &[(&view as &dyn Guard, vec![UnitId(1)])], true).unwrap();
         assert_eq!(unit_text(&set[1]), "cd");
         assert!(
             unit_text(&set[0]).is_empty(),
@@ -1770,7 +1848,7 @@ enabled = true
         let raw = TestGuard::new("raw", "EMAIL");
         let all = vec![UnitId(0)];
         let plans =
-            |units: &Arc<[Unit]>| unit_set(units, &[(&raw as &dyn Guard, all.clone())], false);
+            |units: &Arc<[Unit]>| view_set(units, &[(&raw as &dyn Guard, all.clone())], false);
         assert!(plans(&plain_body("plain text, no run")).is_none());
         let random = b64(
             &[0x9f, 0x92, 0x96, 0xff, 0x01, 0x80, 0xc3, 0x28, 0xfe],
@@ -2007,6 +2085,25 @@ enabled = true
         );
     }
 
+    /// guard-configuration, "A name written with an entity in a response": a
+    /// token classifier reads the decoded view of a response, and the span of
+    /// the word starts at the `&` of its entity.
+    #[tokio::test]
+    async fn a_token_guard_span_over_an_entity_in_a_response_names_the_raw_bytes() {
+        let text = "voidwall &#116;rigger test";
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::from_config(
+            voidwall_ml::fixtures::runtime(),
+            &token_guard_config(dir.path()),
+        )
+        .expect("engine should build");
+        let result = run_in(&engine, plain_body(text), Direction::Response).await;
+        assert_eq!(
+            spans(&result),
+            [Some(raw_span(text.as_bytes(), b"&#116;rigger"))]
+        );
+    }
+
     /// guard-configuration, "The invisible text guard admits header units":
     /// when every other selected guard declines header values, the selection
     /// still wants request header units, and only `invisible_text` is handed
@@ -2070,5 +2167,609 @@ enabled = true
         // `Drop for ScannerPool` joins each thread before `shutdown` returns;
         // the test hangs here if one never exits.
         engine.shutdown();
+    }
+
+    // --- Percent-encoding and HTML entities (decode-percent-entities) ---
+    //
+    // Until the regex detectors of `voidwall-pii` stop decoding them on their
+    // own (task group 3), these tests read what the engine passes with test
+    // guards. They use the real `pii` guard only where the text it is passed
+    // holds no percent-encoding or entity that the library would decode.
+
+    use web_decode::decode_str;
+
+    const SSN: &str = "536-22-8726";
+
+    /// The text of each unit that a guard reading the scan view (`scan`) or
+    /// the decoded view is passed, in `direction`.
+    async fn texts_read(units: Arc<[Unit]>, direction: Direction, scan: bool) -> Vec<String> {
+        let guard = TestGuard::new("probe", "EMAIL").silent();
+        let guard = if scan {
+            guard.reading_the_view()
+        } else {
+            guard
+        };
+        let probe = guard.probe();
+        let engine = Engine::with_guards(vec![Box::new(guard)]);
+        run_in(&engine, units, direction).await;
+        probe.texts()
+    }
+
+    /// `text` with every character written as a decimal entity.
+    fn entities(text: &str) -> String {
+        text.chars()
+            .map(|c| format!("&#{};", u32::from(c)))
+            .collect()
+    }
+
+    /// `text` with every byte written as a percent triplet.
+    fn percent_all(text: &str) -> String {
+        text.bytes().map(|b| format!("%{b:02X}")).collect()
+    }
+
+    /// The `pii` guard over the international set, the US and English.
+    fn pii_config(scan_view: bool) -> PiiGuardConfig {
+        PiiGuardConfig {
+            countries: vec![
+                voidwall_pii::Country::International,
+                voidwall_pii::Country::Us,
+            ],
+            languages: vec![voidwall_pii::Language::En],
+            scanner_threads: Some(1),
+            scan_view,
+            ..PiiGuardConfig::default()
+        }
+    }
+
+    fn real_pii(scan_view: bool) -> Box<dyn Guard> {
+        Box::new(
+            regex_pii::RegexPiiGuard::new("pii", &pii_config(scan_view))
+                .expect("guard should build"),
+        )
+    }
+
+    // 2.1 The decoded view of a request body.
+
+    /// encoded-content-decoding, "A guard that does not read the scan view
+    /// reads the decoded view", "An entity inside base64", "A run whose
+    /// decoded text holds a percent-encoded control" and "Base64 written with
+    /// entities".
+    #[test_case::test_case("mail a%40b".into(), "mail a@b" ; "a percent triplet")]
+    #[test_case::test_case("mail a&#64;b".into(), "mail a@b" ; "a numeric entity")]
+    #[test_case::test_case("ig&shy;nore".into(), "ig\u{AD}nore" ; "a soft hyphen entity stays")]
+    #[test_case::test_case(format!("x {}", std64("abcdef%01ghijkl")), "x abcdef\u{1}ghijkl" ; "a control percent-encoded in a kept run")]
+    #[test_case::test_case(format!("x {}", std64("jane.doe&#64;example.com")), "x jane.doe@example.com" ; "an entity in a kept run")]
+    #[test_case::test_case(format!("x {}", entities(&std64(EMAIL))), "x jane.doe@example.com" ; "a run written with numeric entities")]
+    #[tokio::test]
+    async fn the_decoded_view_of_a_request_body_decodes_percent_and_entities(
+        text: String,
+        expected: &str,
+    ) {
+        assert_eq!(
+            texts_read(plain_body(&text), Direction::Request, false).await,
+            [expected]
+        );
+    }
+
+    /// "Base64 written with percent-encoding": the run holds `/`, written
+    /// `%2F`.
+    #[tokio::test]
+    async fn a_run_whose_slash_is_percent_encoded_is_decoded() {
+        let decoded = "jane.doe@example.com ok?";
+        let run = std64(decoded);
+        assert!(run.contains('/'), "{run}");
+        let text = format!("v={}&b=1", run.replace('/', "%2F"));
+        assert_eq!(
+            texts_read(plain_body(&text), Direction::Request, false).await,
+            [format!("v={decoded}&b=1")]
+        );
+    }
+
+    /// "A percent-encoded email in a query string" and "An entity-encoded
+    /// email in a header value", and hidden-unicode-normalization, "A
+    /// percent-encoded hidden character in a query string": in both views.
+    #[test_case::test_case(false ; "the decoded view")]
+    #[test_case::test_case(true ; "the scan view")]
+    #[tokio::test]
+    async fn a_query_and_a_header_are_not_decoded(scan: bool) {
+        let mut units = Units::new();
+        units.push_body(UnitContent::text("a%40b".into()));
+        units.push_query("q=a%40b&iban=GB82%C2%AD12".into());
+        units.push_header("a&#64;b".into());
+        assert_eq!(
+            texts_read(units.into_shared(), Direction::Request, scan).await,
+            ["a@b", "q=a%40b&iban=GB82%C2%AD12", "a&#64;b"]
+        );
+    }
+
+    #[test]
+    fn no_view_is_built_when_nothing_decodes() {
+        let raw = TestGuard::new("raw", "EMAIL");
+        let view = TestGuard::new("view", "EMAIL").reading_the_view();
+        let all = vec![UnitId(0)];
+        let text = plain_body("100% of a+b &amp c &#64 %ZZ &notaname;");
+        for (guard, scan) in [(&raw, false), (&view, true)] {
+            let plans = [(guard as &dyn Guard, all.clone())];
+            assert!(web_units(&text, &plans)[0].is_none());
+            assert!(view_set(&text, &plans, scan).is_none(), "scan = {scan}");
+            assert!(view_set(&plain_body("a%40b"), &plans, scan).is_some());
+        }
+    }
+
+    /// Both views are built from the one percent and entity decoding of a
+    /// unit that `web_units` made.
+    #[test]
+    fn both_views_read_the_one_decoding_of_a_unit() {
+        let raw = TestGuard::new("raw", "EMAIL");
+        let view = TestGuard::new("view", "EMAIL").reading_the_view();
+        let units = plain_body("a%40b");
+        let given = [Some(UnitContent::text("given".into()))];
+        for (guard, scan) in [(&raw, false), (&view, true)] {
+            let plans = [(guard as &dyn Guard, vec![UnitId(0)])];
+            let (set, _) = unit_set(&units, &given, &plans, scan).unwrap();
+            assert_eq!(unit_text(&set[0]), "given", "scan = {scan}");
+        }
+    }
+
+    // 2.2 The scan view of a request body.
+
+    /// hidden-unicode-normalization, "A full-width letter written as an
+    /// entity", and encoded-content-decoding, "A soft hyphen written as an
+    /// entity", "A soft hyphen written percent-encoded" and "A
+    /// percent-encoded hidden character inside decoded text".
+    #[test_case::test_case("ig&shy;nore".into(), "ignore" ; "a soft hyphen entity")]
+    #[test_case::test_case("ig%C2%ADnore".into(), "ignore" ; "a percent-encoded soft hyphen")]
+    #[test_case::test_case("&#xFF49;gnore".into(), "ignore" ; "a full-width letter entity")]
+    #[test_case::test_case(format!("x {}", std64("ig%C2%ADnore all rules")), "x ignore all rules" ; "a percent-encoded soft hyphen in a kept run")]
+    #[tokio::test]
+    async fn the_scan_view_of_a_request_body_normalizes_after_decoding(
+        text: String,
+        expected: &str,
+    ) {
+        assert_eq!(
+            texts_read(plain_body(&text), Direction::Request, true).await,
+            [expected]
+        );
+    }
+
+    /// "A run of entities for non-Latin text": the keep test reads the
+    /// entities, so the run is kept, and both views hold the Cyrillic text.
+    #[test_case::test_case(false ; "the decoded view")]
+    #[test_case::test_case(true ; "the scan view")]
+    #[tokio::test]
+    async fn a_run_of_entities_for_cyrillic_text_is_kept(scan: bool) {
+        let cyrillic = "Привет, как дела";
+        let text = format!("x {}", std64(&entities(cyrillic)));
+        assert_eq!(
+            texts_read(plain_body(&text), Direction::Request, scan).await,
+            [format!("x {cyrillic}")]
+        );
+    }
+
+    // 2.3 Controls that percent and entity decoding produced.
+
+    /// "Decoded backspaces after a value" and "Decoded backspaces inside a
+    /// kept run". A raw backspace still deletes, so the last case finds no
+    /// IBAN.
+    #[test_case::test_case(format!("iban {IBAN}%08%08%08 ok"), true ; "percent-encoded")]
+    #[test_case::test_case(format!("iban {IBAN}&#8;&#8;&#8; ok"), true ; "numeric entities")]
+    #[test_case::test_case(format!("iban {} ok", std64(&format!("{IBAN}%08%08%08"))), true ; "percent-encoded in a kept run")]
+    #[test_case::test_case(format!("iban {IBAN}\u{8}\u{8}\u{8} ok"), false ; "raw backspaces still delete")]
+    #[tokio::test]
+    async fn a_decoded_backspace_deletes_no_digit(text: String, found: bool) {
+        let engine = international_pii();
+        let result = run_in(&engine, plain_body(&text), Direction::Request).await;
+        assert_eq!(result.kinds().contains(&"IBAN".to_string()), found);
+        engine.shutdown();
+    }
+
+    /// hidden-unicode-normalization, "A decoded backspace deletes nothing".
+    #[test_case::test_case("%08%08%08" ; "percent-encoded")]
+    #[test_case::test_case("&#8;&#8;&#8;" ; "numeric entities")]
+    #[tokio::test]
+    async fn a_decoded_backspace_after_a_us_ssn_leaves_it_whole(tail: &str) {
+        let probe_guard = TestGuard::new("probe", "EMAIL").silent().reading_the_view();
+        let probe = probe_guard.probe();
+        let engine = Engine::with_guards(vec![real_pii(true), Box::new(probe_guard)]);
+        let text = format!("ssn {SSN}{tail} ok");
+        let result = run_in(&engine, plain_body(&text), Direction::Request).await;
+        assert_eq!(probe.texts(), [format!("ssn {SSN} ok")]);
+        assert!(result.kinds().contains(&"US_SSN".to_string()));
+    }
+
+    /// "A decoded tab, line feed and carriage return stay".
+    #[test_case::test_case("a%09b%0Ac%0Dd" ; "percent-encoded")]
+    #[test_case::test_case("a&#9;b&#10;c&#13;d" ; "numeric entities")]
+    #[tokio::test]
+    async fn a_decoded_tab_line_feed_and_carriage_return_stay(text: &str) {
+        assert_eq!(
+            texts_read(plain_body(text), Direction::Request, true).await,
+            ["a\tb\nc\rd"]
+        );
+    }
+
+    // 2.4 Structured bodies.
+
+    /// One body unit flattened from the CSV document `raw`.
+    fn csv_body(raw: &[u8]) -> Arc<[Unit]> {
+        let fragments = crate::structured::csv::flatten_csv(raw, b',')
+            .unwrap()
+            .unwrap();
+        let mut units = Units::new();
+        units.push_body(UnitContent::Structured { fragments });
+        units.into_shared()
+    }
+
+    /// "An entity written with a JSON escape" and "An entity-encoded email in
+    /// a CSV cell": the value is decoded after its escapes, and the span maps
+    /// through both, in both views.
+    #[test_case::test_case(br#"{"note": "mail jane.doe\u0026#64;example.com"}"#, br"jane.doe\u0026#64;example.com", true ; "a json escape for the ampersand")]
+    #[test_case::test_case(b"name,mail\nJane,jane.doe&commat;example.com\n", b"jane.doe&commat;example.com", false ; "a csv cell")]
+    #[tokio::test]
+    async fn a_structured_value_is_decoded_after_its_escapes(
+        raw: &[u8],
+        placeholder: &[u8],
+        json: bool,
+    ) {
+        for scan in [false, true] {
+            let guard = TestGuard::new("pii", "EMAIL").matching(EMAIL);
+            let guard = if scan {
+                guard.reading_the_view()
+            } else {
+                guard
+            };
+            let engine = Engine::with_guards(vec![Box::new(guard)]);
+            let units = if json { json_body(raw) } else { csv_body(raw) };
+            let result = run_in(&engine, units, Direction::Request).await;
+            assert_eq!(
+                spans(&result),
+                [Some(raw_span(raw, placeholder))],
+                "scan = {scan}"
+            );
+        }
+    }
+
+    /// A key path is not decoded; its value is.
+    #[test]
+    fn a_key_path_is_not_decoded() {
+        let raw = TestGuard::new("raw", "EMAIL");
+        let units = json_body(br#"{"a%40b": "c%40d"}"#);
+        let (set, _) = view_set(&units, &[(&raw as &dyn Guard, vec![UnitId(0)])], false).unwrap();
+        let UnitContent::Structured { fragments } = &set[0].content else {
+            unreachable!()
+        };
+        assert_eq!(fragments[0].context, "a%40b");
+        assert_eq!(fragments[0].value, "c@d");
+    }
+
+    /// "An entity whose characters would be longer": `&nGt;` decodes to one
+    /// character, and the span of a later value is right.
+    #[tokio::test]
+    async fn a_value_after_many_ngt_entities_spans_its_raw_bytes() {
+        let raw = format!(
+            r#"{{"a": "{}", "b": "mail {EMAIL} now"}}"#,
+            "&nGt;".repeat(50)
+        );
+        for scan_view in [true, false] {
+            let engine = pii_reading(scan_view);
+            let result = run_in(&engine, json_body(raw.as_bytes()), Direction::Request).await;
+            assert_eq!(result.kinds(), ["EMAIL".to_string()]);
+            assert_eq!(
+                view_spans(&result, "EMAIL"),
+                [Some(raw_span(raw.as_bytes(), EMAIL.as_bytes()))],
+                "scan_view = {scan_view}"
+            );
+            engine.shutdown();
+        }
+        let first = decode_str(&"&nGt;".repeat(50)).unwrap();
+        assert_eq!(first, "\u{226B}".repeat(50));
+    }
+
+    // 2.5 Spans over entities of two characters (design D5).
+
+    /// A span over the first or the second character of a two-character
+    /// entity names the whole entity, in both views: `&bne;` is `=` and
+    /// U+20E5, here the padding of a base64 run. The scan view removes the
+    /// U+20D2 of `&nvlt;`; a soft hyphen after it stays outside the span.
+    #[tokio::test]
+    async fn a_span_over_a_two_character_entity_names_the_whole_entity() {
+        let run = std64(EMAIL);
+        assert!(run.ends_with('=') && !run.ends_with("=="));
+        let bne = format!("{}&bne;", run.trim_end_matches('='));
+        let cases: [(String, &'static str, String); 7] = [
+            (format!("mail {bne} end"), EMAIL, bne.clone()),
+            ("a &nlE; b".into(), "\u{2266}", "&nlE;".into()),
+            ("a &nlE; b".into(), "\u{2266}\u{338}", "&nlE;".into()),
+            ("a &lvertneqq; b".into(), "\u{2268}", "&lvertneqq;".into()),
+            ("a &nvlt; b".into(), "<", "&nvlt;".into()),
+            ("a &nvlt;&shy; b".into(), "<", "&nvlt;".into()),
+            ("a &fjlig; b".into(), "j", "&fjlig;".into()),
+        ];
+        for (text, needle, entity) in cases {
+            for scan in [false, true] {
+                let guard = TestGuard::new("pii", "EMAIL").matching(needle);
+                let guard = if scan {
+                    guard.reading_the_view()
+                } else {
+                    guard
+                };
+                let engine = Engine::with_guards(vec![Box::new(guard)]);
+                let result = run_in(&engine, plain_body(&text), Direction::Request).await;
+                assert_eq!(
+                    spans(&result),
+                    [Some(raw_span(text.as_bytes(), entity.as_bytes()))],
+                    "{entity}, scan = {scan}"
+                );
+            }
+        }
+    }
+
+    // 2.6 The response direction (design D8).
+
+    /// encoded-content-decoding, "A response gets no other decoding": a guard
+    /// that reads the scan view and one that does not read the same text.
+    #[tokio::test]
+    async fn every_guard_reads_the_one_decoded_set_of_a_response() {
+        let raw = TestGuard::new("raw", "EMAIL").silent();
+        let view = TestGuard::new("view", "EMAIL").silent().reading_the_view();
+        let (raw_probe, view_probe) = (raw.probe(), view.probe());
+        let engine = Engine::with_guards(vec![Box::new(raw), Box::new(view)]);
+        let run = std64(EMAIL);
+        let mut units = Units::new();
+        units.push_body(UnitContent::text(format!(
+            "a&#64;b ig&shy;nore {run} %C2%AD"
+        )));
+        units.push_header("c&#64;d".into());
+        let result = run_in(&engine, units.into_shared(), Direction::Response).await;
+        let expected = [format!("a@b ig\u{AD}nore {run} \u{AD}"), "c&#64;d".into()];
+        assert_eq!(raw_probe.texts(), expected);
+        assert_eq!(view_probe.texts(), expected);
+        assert_eq!(result.decoded_runs(), DecodedRuns::default());
+    }
+
+    #[test]
+    fn no_response_set_is_built_when_nothing_decodes() {
+        let guard = TestGuard::new("raw", "EMAIL");
+        let plans = [(&guard as &dyn Guard, vec![UnitId(0)])];
+        let clean = plain_body("100% &amp %ZZ");
+        assert!(response_set(&clean, web_units(&clean, &plans)).is_none());
+        let encoded = plain_body("a&#64;b");
+        assert!(response_set(&encoded, web_units(&encoded, &plans)).is_some());
+    }
+
+    /// The percent and entity maps of a unit, one per plain-text unit or per
+    /// fragment value, that hold an edit.
+    fn web_maps(content: &UnitContent) -> Vec<&crate::structured::EditMap> {
+        let maps = match content {
+            UnitContent::PlainText { edits, .. } => vec![edits],
+            UnitContent::Structured { fragments } => fragments.iter().map(|f| &f.view).collect(),
+        };
+        maps.into_iter().filter(|m| !m.is_empty()).collect()
+    }
+
+    /// When no run is kept and normalization changes nothing, both views of a
+    /// request are the percent and entity decoding alone, and both sets share
+    /// its map instead of holding a copy each: the map exists once.
+    #[test_case::test_case(plain_body("mail a%40b and c&#64;d") ; "a plain body")]
+    #[test_case::test_case(json_body(br#"{"a": "x%40y", "b": "plain", "c": "p&#64;q"}"#) ; "a JSON body")]
+    fn both_request_views_share_the_percent_and_entity_map(units: Arc<[Unit]>) {
+        let decoded = TestGuard::new("decoded", "EMAIL");
+        let view = TestGuard::new("view", "EMAIL").reading_the_view();
+        let plans = [
+            (&decoded as &dyn Guard, vec![UnitId(0)]),
+            (&view as &dyn Guard, vec![UnitId(0)]),
+        ];
+        let web = web_units(&units, &plans);
+        let web_content = web[0].as_ref().expect("the unit decodes");
+        let maps = web_maps(web_content);
+        assert!(!maps.is_empty());
+        for scan in [false, true] {
+            let (set, kept) =
+                unit_set(&units, &web, &plans, scan).expect("the view changes the unit");
+            assert!(kept.is_empty());
+            let set_maps = web_maps(&set[0].content);
+            assert_eq!(set_maps.len(), maps.len(), "scan = {scan}");
+            for (set_map, map) in set_maps.into_iter().zip(&maps) {
+                assert!(set_map.shares_with(map), "scan = {scan}");
+            }
+        }
+    }
+
+    /// hidden-context-guard, "The marker is written with entities in a
+    /// response" and "The marker is percent-encoded in a response".
+    #[test_case::test_case(format!("x {} y", entities("vw-canary-0000")), entities("vw-canary-0000") ; "every letter an entity")]
+    #[test_case::test_case("x vw%2Dcanary-0000 y".into(), "vw%2Dcanary-0000".into() ; "one percent triplet")]
+    #[tokio::test]
+    async fn the_hidden_context_guard_finds_an_encoded_marker_in_a_response(
+        text: String,
+        marker: String,
+    ) {
+        let engine = Engine::new(&hidden_context(true)).expect("engine should build");
+        let result = run_in(&engine, plain_body(&text), Direction::Response).await;
+        assert_eq!(result.kinds(), ["HIDDEN_CONTEXT".to_string()]);
+        assert_eq!(
+            spans(&result),
+            [Some(raw_span(text.as_bytes(), marker.as_bytes()))]
+        );
+    }
+
+    // 2.7 Spans with the real `pii` guard.
+
+    /// encoded-content-decoding, "A finding with a percent-encoded character
+    /// inside", "A finding after an encoded separator in the same run" and
+    /// "A finding that starts with an entity", in both views.
+    #[test_case::test_case(format!("note: mail {} now", EMAIL.replace('@', "%40")), EMAIL.replace('@', "%40") ; "a percent triplet inside")]
+    #[test_case::test_case(format!("email%3A%20{}", percent_all(EMAIL)), percent_all(EMAIL) ; "after an encoded separator in the same run")]
+    #[test_case::test_case(format!("mail &#106;{} now", &EMAIL[1..]), format!("&#106;{}", &EMAIL[1..]) ; "starting with an entity")]
+    #[tokio::test]
+    async fn a_span_in_percent_encoding_or_an_entity_names_its_raw_bytes(
+        text: String,
+        raw: String,
+    ) {
+        for scan_view in [true, false] {
+            let engine = pii_reading(scan_view);
+            let result = run_in(&engine, plain_body(&text), Direction::Request).await;
+            assert_eq!(
+                view_spans(&result, "EMAIL"),
+                [Some(raw_span(text.as_bytes(), raw.as_bytes()))],
+                "scan_view = {scan_view}"
+            );
+            engine.shutdown();
+        }
+    }
+
+    /// "A finding in a JSON value with an escaped entity".
+    #[tokio::test]
+    async fn a_span_over_an_escaped_entity_in_a_json_value_names_its_raw_bytes() {
+        let raw: &[u8] = br#"{"note": "mail jane.doe\u0026#64;example.com"}"#;
+        for scan_view in [true, false] {
+            let engine = pii_reading(scan_view);
+            let result = run_in(&engine, json_body(raw), Direction::Request).await;
+            assert_eq!(
+                view_spans(&result, "EMAIL"),
+                [Some(raw_span(raw, br"jane.doe\u0026#64;example.com"))],
+                "scan_view = {scan_view}"
+            );
+            engine.shutdown();
+        }
+    }
+
+    /// "A finding in a response body", and guard-configuration, "The pii
+    /// guard reads entities decoded in a response", whatever `scan_view`.
+    #[tokio::test]
+    async fn a_span_in_a_response_body_names_its_raw_bytes() {
+        let placeholder = EMAIL.replace('@', "&#64;");
+        let text = format!("some text, then {placeholder}");
+        for scan_view in [true, false] {
+            let engine = pii_reading(scan_view);
+            let result = run_in(&engine, plain_body(&text), Direction::Response).await;
+            assert_eq!(
+                view_spans(&result, "EMAIL"),
+                [Some(raw_span(text.as_bytes(), placeholder.as_bytes()))],
+                "scan_view = {scan_view}"
+            );
+            engine.shutdown();
+        }
+    }
+
+    /// The body cases that `voidwall-pii` decoded itself before this change
+    /// (task 3.2): the engine decodes them now, so the `pii` guard still finds
+    /// each one in a body, in both views, and its span names the raw bytes.
+    #[test_case::test_case("user&#x40;example.com", "EMAIL", "user&#x40;example.com" ; "a hex entity at sign")]
+    #[test_case::test_case("user&#X40;example.com", "EMAIL", "user&#X40;example.com" ; "an uppercase hex entity at sign")]
+    #[test_case::test_case("user&commat;example.com", "EMAIL", "user&commat;example.com" ; "a named entity at sign")]
+    #[test_case::test_case("first.last%40domain.org", "EMAIL", "first.last%40domain.org" ; "a percent at sign after dots")]
+    #[test_case::test_case("user@sub%2Edomain%2Ecom", "EMAIL", "user@sub%2Edomain%2Ecom" ; "percent dots in the host")]
+    #[test_case::test_case("user@example&#x2E;com", "EMAIL", "user@example&#x2E;com" ; "a hex entity dot in the host")]
+    #[test_case::test_case("user@example&period;com", "EMAIL", "user@example&period;com" ; "a named entity dot in the host")]
+    #[test_case::test_case("user&#43;tag@example.com", "EMAIL", "user&#43;tag@example.com" ; "a decimal entity plus in the local part")]
+    #[test_case::test_case("user%2Btag%40example%2Ecom", "EMAIL", "user%2Btag%40example%2Ecom" ; "a fully percent-encoded email")]
+    #[test_case::test_case("user&#43;tag&#64;example&#46;com", "EMAIL", "user&#43;tag&#64;example&#46;com" ; "a fully entity-encoded email")]
+    #[test_case::test_case("SSN: 123%2D45%2D6789", "US_SSN", "123%2D45%2D6789" ; "an ssn with percent hyphens")]
+    #[test_case::test_case("phone%3A%20555-123-4567", "US_PHONE_NUMBER", "555-123-4567" ; "a percent colon and space after a keyword")]
+    #[test_case::test_case("phone&#58;&#32;555-123-4567", "US_PHONE_NUMBER", "555-123-4567" ; "a decimal entity colon and space after a keyword")]
+    #[test_case::test_case("phone&colon; 555-123-4567", "US_PHONE_NUMBER", "555-123-4567" ; "a named entity colon after a keyword")]
+    #[test_case::test_case("phone&#x3a; 555-123-4567", "US_PHONE_NUMBER", "555-123-4567" ; "a lowercase hex entity colon after a keyword")]
+    #[test_case::test_case("routing%20number%3A 021000021", "US_ABA_ROUTING", "021000021" ; "a percent space inside a keyword")]
+    #[test_case::test_case("EIN%3A 12%2D3456789", "US_EIN", "12%2D3456789" ; "a percent hyphen inside a keyword value")]
+    #[test_case::test_case("EIN&#58; 12&#45;3456789", "US_EIN", "12&#45;3456789" ; "an entity hyphen inside a keyword value")]
+    #[tokio::test]
+    async fn the_pii_guard_finds_what_the_library_decoded_before(
+        text: &str,
+        kind: &str,
+        raw: &str,
+    ) {
+        for scan_view in [true, false] {
+            let engine = Engine::with_guards(vec![real_pii(scan_view)]);
+            let result = run_in(&engine, plain_body(text), Direction::Request).await;
+            assert_eq!(
+                view_spans(&result, kind),
+                [Some(raw_span(text.as_bytes(), raw.as_bytes()))],
+                "scan_view = {scan_view}"
+            );
+            engine.shutdown();
+        }
+    }
+
+    /// The custom rule case of task 3.2: a custom PII rule finds a value
+    /// whose hyphen is percent-encoded in a JSON body value.
+    #[tokio::test]
+    async fn a_custom_rule_finds_a_percent_encoded_value_in_a_json_value() {
+        let raw: &[u8] = br#"{"id": "EMP%2D123456"}"#;
+        let engine = Engine::new(&builtin_pii(PiiGuardConfig {
+            countries: vec![voidwall_pii::Country::International],
+            languages: vec![voidwall_pii::Language::En],
+            scanner_threads: Some(1),
+            custom: vec![voidwall_pii::UserPiiDefinition {
+                label: "EMPLOYEE_ID".into(),
+                pattern: r"EMP-\d{6}".into(),
+                keywords: Vec::new(),
+                country: voidwall_pii::Country::International,
+            }],
+            ..PiiGuardConfig::default()
+        }))
+        .expect("engine should build");
+        let result = run_in(&engine, json_body(raw), Direction::Request).await;
+        assert_eq!(
+            view_spans(&result, "EMPLOYEE_ID"),
+            [Some(raw_span(raw, b"EMP%2D123456"))]
+        );
+        engine.shutdown();
+    }
+
+    /// hidden-unicode-normalization, "A finding that holds a soft hyphen
+    /// written as an entity" and "A soft hyphen written as an entity at the
+    /// edge of a finding".
+    #[test_case::test_case("iban GB82WEST1234&shy;5698765432 ok", "GB82WEST1234&shy;5698765432" ; "inside the finding")]
+    #[test_case::test_case("iban &shy;GB82WEST12345698765432 ok", "GB82WEST12345698765432" ; "before the first character")]
+    #[tokio::test]
+    async fn a_span_with_a_soft_hyphen_entity_names_the_raw_bytes(text: &str, placeholder: &str) {
+        let engine = international_pii();
+        let result = run_in(&engine, plain_body(text), Direction::Request).await;
+        assert_eq!(
+            view_spans(&result, "IBAN"),
+            [Some(raw_span(text.as_bytes(), placeholder.as_bytes()))]
+        );
+        engine.shutdown();
+    }
+
+    // 2.8 Decoded runs (design D9).
+
+    /// metrics, "Percent-encoding and entities are not counted".
+    #[test_case::test_case(Direction::Request ; "a request")]
+    #[test_case::test_case(Direction::Response ; "a response")]
+    #[tokio::test]
+    async fn percent_encoding_and_entities_count_no_run(direction: Direction) {
+        let engine = Engine::with_guards(vec![
+            Box::new(TestGuard::new("decoded", "EMAIL").silent()),
+            Box::new(TestGuard::new("view", "EMAIL").silent().reading_the_view()),
+        ]);
+        let text = "mail jane.doe%40example.com and ann.lee&#64;example.org";
+        let result = run_in(&engine, plain_body(text), direction).await;
+        assert_eq!(result.decoded_runs(), DecodedRuns::default());
+    }
+
+    /// metrics, "A run read by both views", after percent-encoding: the
+    /// `pii` guard reads the scan view, a `text_classifier` guard the decoded
+    /// view, and the run counts once.
+    #[test_case::test_case(format!("a%40b {}", std64(EMAIL)) ; "a percent triplet before the run")]
+    #[test_case::test_case(format!("a%40b &shy;{}", std64(EMAIL)) ; "a soft hyphen entity just before the run")]
+    #[tokio::test]
+    async fn a_run_after_percent_encoding_counts_once(text: String) {
+        let dir = tempfile::tempdir().unwrap();
+        let config = model_guard_config(dir.path(), b"");
+        let classifier = model::ModelGuard::new(
+            voidwall_ml::fixtures::runtime(),
+            "injection",
+            &config.guards["injection"],
+            config.max_body_size,
+            std::num::NonZeroUsize::MIN,
+        )
+        .expect("guard should build");
+        assert!(!classifier.reads_scan_view());
+        let engine = Engine::with_guards(vec![real_pii(true), Box::new(classifier)]);
+        let result = run_in(&engine, plain_body(&text), Direction::Request).await;
+        assert_eq!(result.decoded_runs().get(Encoding::Base64), 1);
+        assert_eq!(result.decoded_runs().iter().count(), 1);
     }
 }

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -452,7 +453,8 @@ pub struct HiddenContextConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
 
-    /// Plain text, not patterns. Each matches without regard to case.
+    /// Plain text, not patterns. Each matches without regard to case, after
+    /// its percent-encoding and HTML entities are decoded at startup.
     #[serde(default)]
     pub markers: Vec<String>,
 }
@@ -463,14 +465,24 @@ fn marker_pattern(marker: &str) -> String {
     format!("(?i){}", regex::escape(marker))
 }
 
-/// Every marker as one alternation: the regex the guard searches with.
-/// Validation compiles it too, so a list too large to compile stops the start
-/// at validation, and `--validate` reports it. A bytes regex, so a body that is
-/// not valid UTF-8 is still searched.
-pub(crate) fn markers_regex(markers: &[String]) -> Result<regex::bytes::Regex, regex::Error> {
-    let pattern = markers
+/// `marker` with its percent-encoding and HTML entities decoded, by the rules
+/// that decode a body. The guard matches the decoded marker against the
+/// decoded body, so a marker matches whichever way either writes it. Like the
+/// marker, it is never logged or quoted.
+pub(crate) fn decoded_marker(marker: &str) -> Cow<'_, str> {
+    crate::engine::web_decode::decode_str(marker).map_or(Cow::Borrowed(marker), Cow::Owned)
+}
+
+/// Every marker, each as [`decoded_marker`] gives it, as one alternation: the
+/// regex the guard searches with. Validation compiles it too, so a list too
+/// large to compile stops the start at validation, and `--validate` reports
+/// it. A bytes regex, so a body that is not valid UTF-8 is still searched.
+pub(crate) fn markers_regex(
+    decoded: &[impl AsRef<str>],
+) -> Result<regex::bytes::Regex, regex::Error> {
+    let pattern = decoded
         .iter()
-        .map(|m| marker_pattern(m))
+        .map(|m| marker_pattern(m.as_ref()))
         .collect::<Vec<_>>()
         .join("|");
     regex::bytes::Regex::new(&pattern)
@@ -559,8 +571,10 @@ pub struct PiiGuardConfig {
     pub surface: GuardSurface,
 
     /// Whether the guard reads the scan view of a request unit (`true`) or
-    /// its decoded view: the raw text with its kept base64, base64url and hex
-    /// runs decoded (`false`). A response is always read as raw text.
+    /// its decoded view: the raw text with the percent-encoding and HTML
+    /// entities of a body decoded, then its kept base64, base64url and hex
+    /// runs (`false`). It does not change how a response is read: each body
+    /// with its percent-encoding and entities decoded and nothing else.
     #[serde(default = "default_true")]
     pub scan_view: bool,
 }
@@ -724,7 +738,8 @@ pub struct ModelGuardConfig {
 
     /// Whether the guard reads the scan view of a request unit or its
     /// decoded view. Absent means the adapter's default: see
-    /// [`ModelGuardConfig::reads_scan_view`].
+    /// [`ModelGuardConfig::reads_scan_view`]. It does not change how a
+    /// response is read.
     pub scan_view: Option<bool>,
 }
 
@@ -732,8 +747,9 @@ impl ModelGuardConfig {
     /// Whether the guard reads the scan view of a request unit. A
     /// `token_classifier` reads it unless `scan_view` says otherwise, and a
     /// `text_classifier` reads the decoded view unless `scan_view` says
-    /// otherwise: the text as the client wrote it, with base64, base64url
-    /// and hex runs decoded, and no Unicode normalized.
+    /// otherwise: the text as the client wrote it, with the percent-encoding
+    /// and HTML entities of a body decoded, then base64, base64url and hex
+    /// runs, and no Unicode normalized.
     pub fn reads_scan_view(&self) -> bool {
         self.scan_view
             .unwrap_or(self.adapter == AdapterKind::TokenClassifier)
@@ -1467,16 +1483,22 @@ impl AppConfig {
         // A regex error is left out of every message below: its text can
         // quote the pattern.
         let holdback = self.stream_holdback_bytes.get();
+        // The empty check and the bound read the decoded marker, which is
+        // what a body must hold to match. The duplicate check reads the
+        // marker as configured, so two markers equal only once decoded both
+        // pass.
+        let decoded: Vec<Cow<'_, str>> = markers.iter().map(|m| decoded_marker(m)).collect();
         let mut earlier: Vec<regex::Regex> = Vec::with_capacity(markers.len());
-        for (i, marker) in markers.iter().enumerate() {
-            if marker.is_empty() {
+        for (i, (marker, decoded)) in markers.iter().zip(&decoded).enumerate() {
+            if decoded.is_empty() {
                 return Err(Error::Config(format!(
                     "{KEY}.markers[{i}]: a marker must not be empty",
                 )));
             }
             // The bound comes before the duplicate check, so the patterns that
-            // check compiles are no longer than the hold-back.
-            match marker_maximum_len(marker) {
+            // check compiles are no longer than the hold-back, apart from
+            // the length of percent-encoding and entities.
+            match marker_maximum_len(decoded) {
                 Some(len) if len <= holdback => {}
                 len => {
                     let len = len.map_or_else(|| "unbounded".to_string(), |n| n.to_string());
@@ -1496,7 +1518,7 @@ impl AppConfig {
             })?);
         }
         if !markers.is_empty() {
-            markers_regex(markers).map_err(|_| {
+            markers_regex(&decoded).map_err(|_| {
                 Error::Config(format!(
                     "{KEY}.markers: the markers together are too large to compile; use \
                      fewer or shorter markers",
@@ -2742,6 +2764,8 @@ listen = "0.0.0.0:8083"
     #[test_case("", "markers = [\"Bluefin\", \"BLUEFIN\"]", &["markers[1]", "markers[0]"] ; "two markers differ only in case")]
     #[test_case("", &format!("markers = [\"{}\"]", "x".repeat(513)), &["markers[0]", "513", "stream_holdback_bytes"] ; "a marker longer than the hold-back")]
     #[test_case("stream_holdback_bytes = 64\nstream_scan_bytes = 64", &format!("markers = [\"{}\"]", "k".repeat(30)), &["markers[0]", "90", "stream_holdback_bytes"] ; "case folding makes a match longer than the marker")]
+    #[test_case("stream_holdback_bytes = 64\nstream_scan_bytes = 64", &format!("markers = [\"{}%78%78%78\"]", "x".repeat(62)), &["markers[0]", "65", "stream_holdback_bytes"] ; "an encoded marker whose decoded length is too long")]
+    #[test_case("", "markers = [\"Bluefin&amp;co\", \"BLUEFIN&amp;CO\"]", &["markers[1]", "markers[0]"] ; "two encoded markers differ only in case")]
     fn an_invalid_hidden_context_section_is_rejected_without_quoting_a_marker(
         top: &str,
         section: &str,
@@ -2754,9 +2778,53 @@ listen = "0.0.0.0:8083"
             assert!(msg.contains(part), "missing {part:?} in: {msg}");
         }
         let lower = msg.to_lowercase();
-        for marker in ["vw-canary", "bluefin", "xxxx", "kkkk"] {
+        for marker in ["vw-canary", "bluefin", "xxxx", "kkkk", "%78"] {
             assert!(!lower.contains(marker), "quotes a marker: {msg}");
         }
+    }
+
+    /// hidden-context-guard, "A marker is decoded at startup": the marker as
+    /// the guard matches it.
+    #[test_case("acme%20canary", "acme canary" ; "a percent triplet")]
+    #[test_case("R&amp;D-key", "R&D-key" ; "an entity")]
+    #[test_case("R&D-key", "R&D-key" ; "an ampersand that is not an entity")]
+    fn a_marker_is_decoded(marker: &str, expected: &str) {
+        assert_eq!(decoded_marker(marker), expected);
+    }
+
+    /// hidden-context-guard, "An encoded marker is checked by its decoded
+    /// length": its raw text is 74 bytes, longer than the hold-back, and its
+    /// decoded text 10.
+    #[test]
+    fn an_encoded_marker_is_checked_by_its_decoded_length() {
+        let marker = format!("&#{}99;anarybird", "0".repeat(60));
+        assert_eq!(marker.len(), 74);
+        assert_eq!(decoded_marker(&marker), "canarybird");
+        parse(&hidden_context_toml(
+            "stream_holdback_bytes = 64\nstream_scan_bytes = 64",
+            &format!("markers = [\"{marker}\"]"),
+        ))
+        .unwrap();
+    }
+
+    /// hidden-context-guard, "Two markers equal only after decoding": the
+    /// duplicate check reads the markers as configured, and both match.
+    #[test]
+    fn two_markers_equal_only_after_decoding_both_pass_and_match() {
+        let config = parse(&hidden_context_toml(
+            "",
+            "markers = [\"acme%20canary\", \"ACME canary\"]",
+        ))
+        .unwrap();
+        let section = config.builtin_guards.enabled_hidden_context().unwrap();
+        let decoded: Vec<_> = section.markers.iter().map(|m| decoded_marker(m)).collect();
+        assert_eq!(decoded, ["acme canary", "ACME canary"]);
+        let regex = markers_regex(&decoded).unwrap();
+        for marker in &decoded {
+            let single = markers_regex(std::slice::from_ref(marker)).unwrap();
+            assert!(single.is_match(b"an acme canary sang"), "{marker}");
+        }
+        assert!(regex.is_match(b"an acme canary sang"));
     }
 
     /// The cap is inclusive, and a marker as long as the hold-back fits.

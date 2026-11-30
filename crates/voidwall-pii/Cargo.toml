@@ -10,7 +10,6 @@ license.workspace = true
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 vectorscan-rs = "0.0.6"
-percent-encoding = "2"
 log = "0.4"
 # CRC32 (IEEE) for the checksums of npm and GitLab routable tokens.
 crc32fast = "1.5"

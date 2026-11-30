@@ -22,11 +22,13 @@
 //   CONTENT_TYPE  - text | json | csv              (default: json)
 //   PAYLOAD       - small | medium | large         (default: medium)
 //   PII           - true | false                   (default: true)
-//   CORPUS        - pii | clean | unicode | encoded | longwords
-//                   (default: pii, or clean when PII=false). unicode is
-//                   non-ASCII text with no PII; encoded holds base64 and hex
-//                   runs that decode to text; longwords holds long ASCII
-//                   identifiers that decode to nothing kept. These three are
+//   CORPUS        - pii | clean | unicode | encoded | longwords | pctent |
+//                   pcttrap (default: pii, or clean when PII=false). unicode
+//                   is non-ASCII text with no PII; encoded holds base64 and
+//                   hex runs that decode to text; longwords holds long ASCII
+//                   identifiers that decode to nothing kept; pctent holds
+//                   %XX and HTML-entity runs that decode to text; pcttrap
+//                   holds `%` and `&` that decode to nothing. These five are
 //                   for text and json only.
 
 import http from "k6/http";
@@ -71,6 +73,16 @@ const bodies = {
       medium: open("../payloads/longwords_medium.json"),
       large: open("../payloads/longwords_large.json"),
     },
+    pctent: {
+      small: open("../payloads/pctent_small.json"),
+      medium: open("../payloads/pctent_medium.json"),
+      large: open("../payloads/pctent_large.json"),
+    },
+    pcttrap: {
+      small: open("../payloads/pcttrap_small.json"),
+      medium: open("../payloads/pcttrap_medium.json"),
+      large: open("../payloads/pcttrap_large.json"),
+    },
     contentType: "application/json",
   },
   // text/plain reuses the JSON byte streams — the API treats the body as
@@ -101,6 +113,16 @@ const bodies = {
       small: open("../payloads/longwords_small.json"),
       medium: open("../payloads/longwords_medium.json"),
       large: open("../payloads/longwords_large.json"),
+    },
+    pctent: {
+      small: open("../payloads/pctent_small.json"),
+      medium: open("../payloads/pctent_medium.json"),
+      large: open("../payloads/pctent_large.json"),
+    },
+    pcttrap: {
+      small: open("../payloads/pcttrap_small.json"),
+      medium: open("../payloads/pcttrap_medium.json"),
+      large: open("../payloads/pcttrap_large.json"),
     },
     contentType: "text/plain",
   },

@@ -1,0 +1,26 @@
+WHATWG HTML named character references
+--------------------------------------
+
+Voidwall decodes HTML named character references with a table generated from
+the list of the HTML Living Standard:
+
+  Source:  https://html.spec.whatwg.org/entities.json
+  SHA-256: d741d877ac77c4194c4ad526b5b4a19aef8dfe411ab840a466891cdbb9f362e6
+  Section: https://html.spec.whatwg.org/multipage/named-characters.html
+
+Copyright (c) WHATWG (Apple, Google, Mozilla, Microsoft). This work is licensed
+under a Creative Commons Attribution 4.0 International License. To the extent
+portions of it are incorporated into source code, such portions in the source
+code are licensed under the BSD 3-Clause License instead.
+
+  License: https://creativecommons.org/licenses/by/4.0/
+  BSD 3-Clause text for the table in source code: LICENSE-BSD-3-Clause
+
+Changes: the table keeps only the names that end with ";", and the names
+"nGt" and "nLt" keep their first character only (U+226B and U+226A, without
+U+20D2), "nbsp" is a space (U+0020) in place of U+00A0, and "hyphen" is "-"
+(U+002D) in place of U+2010. The table is
+crates/voidwall/src/engine/web_decode/entities.rs, written by
+crates/voidwall/scripts/gen-entities.py.
+
+The material is provided as is, without warranty of any kind.

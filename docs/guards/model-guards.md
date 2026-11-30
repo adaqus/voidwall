@@ -39,8 +39,10 @@ threshold.
 [scan view](README.md#the-scan-view) or the
 [decoded view](README.md#encoded-runs-and-the-decoded-view). A `token_classifier` scores
 the scan view by default, and a `text_classifier` the decoded view. Both views decode the
-base64 and hex runs of a body, so a prompt injection written in base64 reaches the model
-as text. A response is always scored as raw text.
+percent-encoding, HTML entities, and base64 and hex runs of a body, so a prompt injection
+written in base64 or in numeric entities reaches the model as text. In a response, the
+guard scores the [response view](README.md#in-a-response), whatever `scan_view` says: the
+body with its percent-encoding and HTML entities decoded, and no other change.
 
 ## Labels
 

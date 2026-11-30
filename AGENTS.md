@@ -103,7 +103,8 @@ cargo deny check licenses
 gate (`deny.toml`) and generates the crate notices with `cargo-about` (`about.toml`). Install
 the tools with `cargo install --locked cargo-deny` and
 `cargo install --locked --features cli cargo-about`. Vendored license texts for ONNX
-Runtime, pyke's build, and Eigen live in `licenses/`.
+Runtime, pyke's build, Eigen, Oniguruma, and the WHATWG HTML named character reference
+list live in `licenses/`.
 
 Treat Clippy warnings as errors. The workspace uses Rust edition 2024.
 
