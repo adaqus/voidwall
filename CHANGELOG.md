@@ -3,6 +3,40 @@
 All notable changes to Voidwall. Each section lists the conventional commits of
 one release, grouped by type.
 
+## [0.10.0] - 2026-11-30
+
+### Features
+
+- **engine:** Decode percent-encoding and HTML entities in bodies
+
+### Documentation
+
+- **recipes:** Add Open WebUI recipe with proxy and Function options
+- Add the proposal-review skill and its OpenSpec workflow step
+
+### Tests
+
+- **metrics:** Use protobuf 3 getters from prometheus 0.14
+
+### Build
+
+- **deps:** Bump hyper-util from 0.1.20 to 0.1.21
+- **deps:** Bump procfs from 0.17.0 to 0.18.0
+- **deps:** Bump log from 0.4.29 to 0.4.35
+- **deps:** Bump prost from 0.14.4 to 0.14.6
+- **deps:** Bump prometheus from 0.13.4 to 0.14.0
+- **deps:** Bump bytes from 1.11.1 to 1.12.2
+- **deps:** Bump unicode-normalization from 0.1.25 to 0.1.26
+- **deps:** Bump tikv-jemallocator from 0.6.1 to 0.7.0
+- **deps:** Bump toml from 0.8.23 to 1.2.0+spec-1.1.0
+- **deps:** Bump regex-syntax from 0.8.11 to 0.8.12
+- **deps:** Bump transformers in /crates/voidwall-ml/parity
+
+### CI
+
+- **deps:** Bump taiki-e/install-action from 2.90.3 to 2.90.5
+- **deps:** Bump taiki-e/install-action from 2.90.5 to 2.90.8
+
 ## [0.9.0] - 2026-11-19
 
 ### Features
