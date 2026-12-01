@@ -18,6 +18,14 @@
 #   docker/ctl piimb-eval          # score the voidwall-pii regex engine on the PII
 #                                  # Masking Benchmark's English tasks, with its own
 #                                  # metric code (needs python3 3.11+)
+#   docker/ctl injection-fp-eval [VERSION...]
+#                                  # measure how often a prompt-injection model
+#                                  # (IFP_MODEL) flags benign and attack prompts,
+#                                  # plain and encoded, on each published release
+#                                  # image (default: every release run.py pins);
+#                                  # needs docker and
+#                                  # python3 3.11+; see
+#                                  # crates/voidwall-eval/injection-fp/README.md
 #   docker/ctl parity              # run the parity checks of wolf-small
 #                                  # (text_classifier) and bards v2
 #                                  # (token_classifier) against new Python
@@ -48,6 +56,20 @@
 #                    to refresh it
 #   PIIMB_TASK     - ai4privacy-en|gretel|nemotron-pii|privy: score one task only;
 #                    not a full benchmark result (default: all four)
+#
+# injection-fp-eval env vars:
+#   IFP_BROWSESAFE - BrowseSafe-Bench pages per label, benign and malicious
+#                    (default: 150, about 50 min per release with wolf-small
+#                    on 12 CPUs; 0 = skip the pages)
+#   IFP_WORKERS    - requests in flight (default: 6)
+#   IFP_RERUN      - 1 = measure each release again, even when its saved
+#                    results came from the same corpus, model, config and
+#                    image (default: 0, reuse them)
+#   The tables cover only the releases named on the command line.
+#   IFP_MODEL      - wolf-small (shipped in every image) or horizon-base
+#                    (Horizon Labs base, fetched and mounted; default:
+#                    wolf-small); results go to .cache/injection-fp/results/
+#                    for wolf-small and results-<model>/ for another model
 #
 # parity env vars (each overrides the default of both models):
 #   PARITY_MAX_TOKENS - window length of the references (default: 2048 for
@@ -255,6 +277,61 @@ cmd_piimb_eval() {
 
     "$venv/bin/python" -I "$PROJECT_DIR/crates/voidwall-eval/piimb/score.py" \
         "$rev_dir/src" "$rev_dir/data/test_sentences.jsonl" "$spans" "$revision" $tasks
+}
+
+IFP_DIR="crates/voidwall-eval/injection-fp"
+# What build_corpus.py and run.py import to read the parquet files.
+IFP_PINS="pyarrow==26.0.1"
+
+cmd_injection_fp_eval() {
+    if ! command -v docker >/dev/null; then
+        echo "injection-fp-eval needs docker to run the release images." >&2
+        exit 2
+    fi
+    if ! command -v python3 >/dev/null \
+        || ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))'; then
+        echo "injection-fp-eval needs python3 3.11 or later on the host." >&2
+        exit 2
+    fi
+
+    local cache="$PROJECT_DIR/.cache/injection-fp"
+    local venv="$cache/venv"
+    if [ "$(cat "$venv/.voidwall-pins" 2>/dev/null)" != "$IFP_PINS" ]; then
+        echo "Installing the harness's Python packages into .cache/injection-fp/venv..."
+        rm -rf "$venv"
+        if ! python3 -m venv "$venv"; then
+            echo "Cannot create a Python venv; install the venv module (on Debian/Ubuntu: python3-venv)." >&2
+            exit 2
+        fi
+        "$venv/bin/pip" install --quiet --disable-pip-version-check $IFP_PINS
+        echo "$IFP_PINS" > "$venv/.voidwall-pins"
+    fi
+
+    local pages="${IFP_BROWSESAFE:-150}"
+    local workers="${IFP_WORKERS:-6}"
+    local model="${IFP_MODEL:-wolf-small}"
+    local results="$cache/results"
+    if [ "$model" != wolf-small ]; then results="$cache/results-$model"; fi
+    # Progress goes to stderr and the tables to stdout, so `> file.md` keeps only the tables.
+    "$venv/bin/python" -I "$PROJECT_DIR/$IFP_DIR/fetch.py" "$cache/data" "$model" >&2
+    local browse=()
+    if [ "$pages" -gt 0 ]; then browse=(--browsesafe "$pages"); fi
+    "$venv/bin/python" -I "$PROJECT_DIR/$IFP_DIR/build_corpus.py" "$cache/data" "$cache/corpus" "${browse[@]}" >&2
+    if [ "$pages" -eq 0 ]; then rm -f "$cache/corpus/browsesafe.jsonl"; fi
+
+    local versions=("$@")
+    if [ "${#versions[@]}" -eq 0 ]; then
+        mapfile -t versions < <("$venv/bin/python" -I "$PROJECT_DIR/$IFP_DIR/run.py" --list)
+    fi
+    local rerun=()
+    if [ "${IFP_RERUN:-0}" = 1 ]; then rerun=(--rerun); fi
+    local v
+    for v in "${versions[@]}"; do
+        "$venv/bin/python" -I "$PROJECT_DIR/$IFP_DIR/run.py" "$v" "$cache/corpus" "$results" \
+            --cache "$cache/data" --workers "$workers" --model "$model" "${rerun[@]}" >&2
+    done
+    # Only the releases named on the command line; with none named, every release.
+    "$venv/bin/python" -I "$PROJECT_DIR/$IFP_DIR/report.py" "$results" "$@"
 }
 
 # The parity files of the revisions that docker/fetch-models.sh pins. The dev
@@ -496,6 +573,7 @@ case "${1:-}" in
     soak)             cmd_soak ;;
     ai4p-eval)        cmd_ai4p_eval ;;
     piimb-eval)       cmd_piimb_eval ;;
+    injection-fp-eval) shift; cmd_injection_fp_eval "$@" ;;
     parity)           cmd_parity ;;
     release)          cmd_release ;;
     *)                usage ;;
