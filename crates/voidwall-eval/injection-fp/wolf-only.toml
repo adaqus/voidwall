@@ -1,0 +1,33 @@
+# Voidwall config for the injection false-positive measurement (README.md).
+#
+# One guard only: Wolf Defender Small, the prompt-injection model every image ships,
+# with the values of the image config (window 2,048 tokens, overlap 64, threshold 0.9).
+# The same file is valid on every measured release, so the model, its settings and
+# this file are equal in every run and only the Voidwall code differs.
+#
+# No PII guard and no `invisible_text` guard: a block in this config is always
+# Wolf's PROMPT_INJECTION finding.
+
+max_body_size = 1048576
+on_error = "fail_close"
+
+[guards.prompt_injection]
+adapter = "text_classifier"
+model_path = "/opt/voidwall/models/wolf-small/model.onnx"
+tokenizer_path = "/opt/voidwall/models/wolf-small/tokenizer.json"
+max_tokens = 2048
+labels = ["PROMPT_INJECTION"]
+overlap_tokens = 64
+
+[guards.prompt_injection.thresholds]
+PROMPT_INJECTION = 0.9
+
+[reverse_proxy]
+enabled = false
+
+[http_api]
+enabled = true
+listen = "0.0.0.0:8083"
+
+[admin]
+listen = "0.0.0.0:9090"

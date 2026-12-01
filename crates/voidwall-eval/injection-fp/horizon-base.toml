@@ -1,0 +1,33 @@
+# Voidwall config for the injection false-positive measurement (README.md), second model.
+#
+# One guard only: Horizon Labs Prompt Injection Guard base (ModernBERT, 308M,
+# Apache-2.0), revision 24acea467194b6747dff34d8ec421af40e77b16f, FP32 ONNX. No image
+# ships it: run.py mounts the files fetch.py downloaded on /models/horizon-base.
+#
+# The values are the model card's defaults: a 2,048-token window with a 512-token
+# overlap, threshold 0.5. Its labels are SAFE (0) and INJECTION (1), so class 1 is the
+# class the guard reports.
+
+max_body_size = 1048576
+on_error = "fail_close"
+
+[guards.prompt_injection]
+adapter = "text_classifier"
+model_path = "/models/horizon-base/onnx/model.onnx"
+tokenizer_path = "/models/horizon-base/tokenizer.json"
+max_tokens = 2048
+labels = ["PROMPT_INJECTION"]
+overlap_tokens = 512
+
+[guards.prompt_injection.thresholds]
+PROMPT_INJECTION = 0.5
+
+[reverse_proxy]
+enabled = false
+
+[http_api]
+enabled = true
+listen = "0.0.0.0:8083"
+
+[admin]
+listen = "0.0.0.0:9090"
