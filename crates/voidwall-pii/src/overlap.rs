@@ -13,8 +13,8 @@ use log::debug;
 use crate::{PiiKind, PiiMatch};
 
 /// Priority groups. Within each group, earlier index wins. Across groups,
-/// no precedence is asserted — different families shouldn't produce
-/// equal-span matches.
+/// the earlier group wins: different families shouldn't produce equal-span
+/// matches, but the order must still be total for `sort_by`.
 const PRIORITY_GROUPS: &[&[PiiKind]] = &[
     // Phone: country-scoped beats international.
     &[
@@ -62,20 +62,16 @@ fn priority_rank(kind: PiiKind) -> Option<(usize, usize)> {
 }
 
 /// Compares two kinds by priority. Returns `Ordering::Less` when `a` should
-/// win (be kept). Falls back to `PiiKind` discriminant order so the result
-/// is deterministic even when no priority entry exists.
+/// win (be kept). Listed kinds come first, by group and then by position in
+/// the group; the rest follow in `PiiKind` discriminant order. One key per
+/// kind makes this a total order, so the result does not depend on the order
+/// of the input.
 fn cmp_priority(a: PiiKind, b: PiiKind) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    match (priority_rank(a), priority_rank(b)) {
-        (Some((g1, p1)), Some((g2, p2))) if g1 == g2 => p1.cmp(&p2),
-        // If only one is in a group, the listed one wins. Cross-group matches
-        // shouldn't occur in practice; we don't assert precedence either way.
-        (Some(_), None) => Ordering::Less,
-        (None, Some(_)) => Ordering::Greater,
-        // Neither in a group, or different groups: stable tie-break on
-        // discriminant order.
-        _ => (a as u32).cmp(&(b as u32)),
-    }
+    let key = |kind: PiiKind| match priority_rank(kind) {
+        Some((group, pos)) => (0, group, pos),
+        None => (1, kind as usize, 0),
+    };
+    key(a).cmp(&key(b))
 }
 
 /// Returns `true` if `a` should be kept and `b` dropped.
@@ -269,6 +265,47 @@ mod tests {
         let input = vec![m(winner, 0, 12), m(loser, 0, 12)];
         let out = resolve_overlaps(input);
         assert_eq!(out, vec![m(winner, 0, 12)]);
+    }
+
+    #[test]
+    fn priority_is_a_total_order_over_every_kind() {
+        // A relation that agrees with one sorted list on every pair is that
+        // list's order, so it is transitive: sort_by needs nothing more.
+        let mut kinds = PiiKind::all().to_vec();
+        kinds.sort_by(|a, b| cmp_priority(*a, *b));
+        for (i, a) in kinds.iter().enumerate() {
+            assert!(cmp_priority(*a, *a).is_eq(), "{a:?} equals itself");
+            for b in &kinds[i + 1..] {
+                assert!(cmp_priority(*a, *b).is_lt(), "{a:?} before {b:?}");
+                assert!(cmp_priority(*b, *a).is_gt(), "{b:?} after {a:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn equal_span_across_groups_keeps_one_kind_for_every_input_order() {
+        // The group order used to come from discriminants, which made a
+        // cycle: GbZa passport < generic passport < GB phone < GbZa passport.
+        let kinds = [
+            PiiKind::GbZaPassportNumber,
+            PiiKind::PassportNumber,
+            PiiKind::GbPhoneNumber,
+        ];
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let input = order.iter().map(|&i| m(kinds[i], 0, 9)).collect();
+            assert_eq!(
+                resolve_overlaps(input),
+                vec![m(PiiKind::GbPhoneNumber, 0, 9)],
+                "input order {order:?}"
+            );
+        }
     }
 
     #[test_case(PiiKind::GbZaPassportNumber, PiiKind::PassportNumber ; "gb_za beats generic")]
