@@ -101,3 +101,5 @@ rules:
     - Every task names a verification check.
     - A change that adds, renames, or removes a metric family, or changes its labels,
       buckets, or meaning, has a task to update docker/grafana/dashboards/voidwall.json.
+    - The final review task says to review the diff against the spec deltas per REVIEW.md,
+      and names no reviewer.
