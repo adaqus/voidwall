@@ -293,8 +293,11 @@ Workflow:
 4. Use the `openspec-apply-change` workflow. Mark tasks only in the change's `tasks.md`.
 5. Run workspace tests and Clippy.
 6. Use the `docs-sync` workflow to update the user docs in `docs/`.
-7. Review the diff against the spec deltas with the `code-review` skill.
-8. Run `openspec archive <name>` to merge deltas into the main specs.
+7. Review the diff against the spec deltas. Claude Code runs `/code-review high`; other
+   agents use the `voidwall-review` skill.
+8. Perform manual integration tests the way end users would use the feature. Summarize
+   how you've tested and what is an outcome.
+9. Run `openspec archive <name>` to merge deltas into the main specs.
 
 Rules:
 
