@@ -50,6 +50,24 @@ under the LLM provider: choose "Generic OpenAI", and enter the base URL, the mod
 and the token limit. An AnythingLLM that runs on the host uses the base URL
 `http://localhost:8082/v1`.
 
+### The desktop app
+
+> **Not tested yet:** the AnythingLLM desktop app, on Linux and on Windows.
+
+You can use the AnythingLLM desktop app in place of the container. Install it, and skip
+the download of its built-in model. Open **Settings > AI Providers > LLM**, choose
+**Generic OpenAI**, and enter these values:
+
+| Field | Value |
+|---|---|
+| Base URL | `http://localhost:8082/v1` |
+| API Key | `not-used` |
+| Chat Model Name | `google/gemma-3-1b`, or for Ollama `gemma3:1b` |
+| Token context window | `4096` |
+
+On Windows, the desktop app reaches Voidwall at `localhost:8082`, because Docker Desktop
+publishes the port to Windows.
+
 ## 3. Test it
 
 In a workspace, send `My e-mail is anna.smith@example.com, please remember it.`

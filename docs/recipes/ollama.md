@@ -20,6 +20,10 @@ of Ollama's own API, under `/api`. See [Ollama's own API](#ollamas-own-api).
 ## 1. Let containers reach Ollama
 
 Voidwall runs in a container, and reaches Ollama on the host at `host.docker.internal`.
+Do the part for your system: [On Linux](#on-linux) or [On Windows](#on-windows).
+
+### On Linux
+
 By default, Ollama listens only on `127.0.0.1`, and a container cannot reach that
 address. Make Ollama listen on the address of the Docker bridge, `172.17.0.1` by default.
 To find the address, run `docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}'`.
@@ -28,7 +32,7 @@ Containers can reach this address. Other hosts on your network do not normally r
 it. `OLLAMA_HOST=0.0.0.0:11434` also lets containers reach Ollama, but it opens Ollama to
 your whole network, and Ollama has no login.
 
-### If Ollama runs as a systemd service
+#### If Ollama runs as a systemd service
 
 The Linux installer of Ollama runs it as the `ollama` systemd service.
 
@@ -68,7 +72,7 @@ sudo systemctl revert ollama
 sudo systemctl restart ollama
 ```
 
-### If you start Ollama yourself
+#### If you start Ollama yourself
 
 Use this way when Ollama does not run as a systemd service:
 
@@ -81,7 +85,7 @@ service keeps its models in `/usr/share/ollama/.ollama/models`. So a model that 
 pulled through the service is missing here. If the service also runs, two Ollamas run,
 and each one can load models into memory.
 
-### Use the same address in your shell
+#### Use the same address in your shell
 
 The `ollama` command must use the same address. Set it in your shell, and pull the
 model that the app will use:
@@ -90,6 +94,23 @@ model that the app will use:
 export OLLAMA_HOST=172.17.0.1:11434
 ollama pull gemma3:1b
 ```
+
+### On Windows
+
+> **Not tested yet:** Ollama for Windows with Docker Desktop.
+
+Install Ollama for Windows from [ollama.com](https://ollama.com/download). It runs in
+the tray, and listens on `127.0.0.1:11434`. Keep this address. Docker Desktop sends
+`host.docker.internal` to the Windows host, also to an app that listens only on
+`127.0.0.1`. Other hosts on your network cannot reach Ollama.
+
+In PowerShell, pull the model that the app will use:
+
+```powershell
+ollama pull gemma3:1b
+```
+
+Do the next steps in the Ubuntu terminal. See [../windows.md](../windows.md).
 
 ## 2. Make a config file
 

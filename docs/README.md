@@ -12,6 +12,7 @@ These docs describe one release. Open them at the tag of the image you run, for 
 - [About](about.md): what Voidwall is, how you use it, and the project status.
 - [Quick start](quick-start.md): run the image and send test messages.
 - [Hardware](hardware.md): the CPU, memory, and disk that Voidwall needs.
+- [Windows](windows.md): run the image in Docker Desktop on Windows.
 
 ## Recipes
 

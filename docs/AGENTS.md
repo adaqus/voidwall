@@ -15,12 +15,13 @@ change makes old. Run it after a change, and read this file first.
 | `about.md` | What Voidwall is, its guards, ONNX Runtime, project status, licence |
 | `quick-start.md` | The first run of the image |
 | `hardware.md` | CPU, memory, disk, and platforms |
+| `windows.md` | Docker Desktop on Windows: setup, the Ubuntu terminal, memory. The recipes hold their own Windows parts. |
 | `recipes/` | `README.md` with the shared proxy setup, and one page per integration: `lm-studio.md`, `ollama.md`, `anythingllm.md`, `litellm.md`, `open-webui.md` |
 | `configuration.md` | Every configuration key, its default, and validation |
 | `api-reference.md` | The HTTP API and the admin server; it links `openapi.json` |
 | `guards/` | `README.md`, `pii-regex.md`, `model-guards.md`, `hidden-context.md`, `invisible-text.md`, `custom-guard.md` |
 | `owasp-coverage.md` | OWASP Top 10 for LLM Applications (2026) coverage |
-| `dev/` | Contributor material: the backlog, the TODO list, load testing |
+| `dev/` | Contributor material: the backlog, the TODO list, load testing, the Windows test |
 
 More topics come later. Add a page to the index when you add it to `docs/`.
 

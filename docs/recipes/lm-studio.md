@@ -19,9 +19,13 @@ AnythingLLM recipe, or the [LiteLLM recipe](litellm.md).
 ## 1. Let containers reach LM Studio
 
 Voidwall runs in a container, and reaches LM Studio on the host at
-`host.docker.internal`. By default, LM Studio listens only on `127.0.0.1`, and a
-container cannot reach that address. Start the server on the address of the Docker
-bridge, `172.17.0.1` by default:
+`host.docker.internal`. Do the part for your system: [On Linux](#on-linux) or
+[On Windows](#on-windows).
+
+### On Linux
+
+By default, LM Studio listens only on `127.0.0.1`, and a container cannot reach that
+address. Start the server on the address of the Docker bridge, `172.17.0.1` by default:
 
 ```bash
 lms server start --bind 172.17.0.1 --port 1234
@@ -33,6 +37,20 @@ it. To find the address, run `docker network inspect bridge --format '{{(index .
 network.
 
 Load the model that the app will use, for example `lms load google/gemma-3-1b`.
+
+### On Windows
+
+> **Not tested yet:** LM Studio for Windows with Docker Desktop.
+
+Start the server of LM Studio on its default address, `127.0.0.1`, port `1234`. In
+PowerShell, run `lms server start --port 1234`, or start the server in the Developer tab
+of LM Studio. Do not turn on "Serve on Local Network". Docker Desktop sends
+`host.docker.internal` to the Windows host, also to an app that listens only on
+`127.0.0.1`.
+
+Load the model that the app will use, for example `lms load google/gemma-3-1b`.
+
+Do the next steps in the Ubuntu terminal. See [../windows.md](../windows.md).
 
 ## 2. Make a config file
 

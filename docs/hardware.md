@@ -4,7 +4,7 @@
 
 | | Requirement |
 |---|---|
-| Operating system | Linux. Voidwall supports no other operating system. |
+| Operating system | Linux. On Windows, the image runs in Docker Desktop with WSL 2. See [windows.md](windows.md). |
 | CPU architecture | x86-64 (amd64). There is no ARM build. |
 | CPU level | x86-64-v3: Intel Haswell (2013) or later, or any AMD Ryzen. ONNX Runtime needs it. |
 | GPU | Not used. Model guards run on the CPU. |
