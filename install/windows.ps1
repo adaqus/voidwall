@@ -672,7 +672,8 @@ function Write-Summary([hashtable]$Server, [string]$ConfigPath) {
     Write-Host ''
     Write-Host '  Update     run this script again. It downloads the newest Voidwall and writes'
     Write-Host '             a new config. It keeps the old config as voidwall.toml.bak.'
-    Write-Host "  Config     $ConfigPath  (after a change: docker restart voidwall)"
+    Write-Host "  Config     $ConfigPath"
+    Write-Host '             After a change to the config: docker restart voidwall'
     Write-Host '  Log        docker logs voidwall'
     Write-Host '  Stop       docker stop voidwall'
     Write-Host '  Remove     run this script again with -Uninstall'

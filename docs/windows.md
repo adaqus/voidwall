@@ -21,7 +21,9 @@ and less than $10 million of annual revenue. Other companies need a paid Docker 
 
 ## Quick setup
 
-A script does the whole setup. Open PowerShell, not as administrator, and run:
+A script does the whole setup. Open Windows PowerShell from the Start menu, and run the
+command below. You do not need "Run as administrator": when a step needs admin rights,
+Windows asks you.
 
 ```powershell
 irm https://raw.githubusercontent.com/adaqus/voidwall/main/install/windows.ps1 | iex
