@@ -638,7 +638,7 @@ function Test-Chain([hashtable]$Server) {
     }
 
     if ($SkipChat) { return }
-    Write-Info "Sending a clean message to $($Server.Model). Without a GPU, this can take a minute."
+    Write-Info "Sending a clean message to $($Server.Model)."
     $body = @{
         model      = $Server.Model
         max_tokens = 20
@@ -664,10 +664,14 @@ function Write-Summary([hashtable]$Server, [string]$ConfigPath) {
     Write-Host "  Model      $($Server.Model)"
     Write-Host ''
     Write-Host '  AnythingLLM desktop: Settings > AI Providers > LLM > Generic OpenAI.'
-    Write-Host '  Enter the base URL, the API key, the model, and a token context window of 4096.'
+    Write-Host '  Enter the base URL, the API key, and the model.'
     Write-Host '  Other apps: choose an OpenAI-compatible provider, and enter the same values.'
     Write-Host ''
-    Write-Host '  Voidwall starts again when Docker Desktop starts.'
+    Write-Host '  Voidwall runs only while Docker Desktop runs. Each time Docker Desktop' -ForegroundColor Yellow
+    Write-Host '  starts, Voidwall starts again.' -ForegroundColor Yellow
+    Write-Host ''
+    Write-Host '  Update     run this script again. It downloads the newest Voidwall and writes'
+    Write-Host '             a new config. It keeps the old config as voidwall.toml.bak.'
     Write-Host "  Config     $ConfigPath  (after a change: docker restart voidwall)"
     Write-Host '  Log        docker logs voidwall'
     Write-Host '  Stop       docker stop voidwall'
@@ -706,6 +710,10 @@ function Invoke-Main {
     Write-Host 'Voidwall setup for Windows' -ForegroundColor Cyan
     $script:Curl = Get-CurlExe
     if ($Uninstall) { Invoke-Uninstall; return }
+
+    Write-Host 'This script installs Voidwall and starts it. It takes a few minutes.'
+    Write-Host 'Before it installs a program or downloads a model, it asks you. Docker Desktop'
+    Write-Host 'can also ask you to accept its agreement in its own window.'
 
     if ($script:OnWindows) {
         Test-Pc

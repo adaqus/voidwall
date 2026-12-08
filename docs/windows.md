@@ -42,8 +42,12 @@ The script asks before it installs anything. It does these steps:
 7. It prints the base URL, `http://localhost:8082/v1`, and the values to enter in
    AnythingLLM or in another app.
 
-The container starts again when Docker Desktop starts. You can run the script again at
-any time.
+Voidwall runs only while Docker Desktop runs. Each time Docker Desktop starts, Voidwall
+starts again.
+
+To update Voidwall, run the script again. It downloads the newest release, writes a new
+config, and keeps the old config as `voidwall.toml.bak`. If you changed the config, copy
+your changes from the `.bak` file to the new config, and run `docker restart voidwall`.
 
 To give options to the script, run it in this way:
 
