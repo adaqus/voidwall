@@ -3,6 +3,48 @@
 All notable changes to Voidwall. Each section lists the conventional commits of
 one release, grouped by type.
 
+## [0.11.0] - 2026-12-09
+
+### Features
+
+- **install:** Add a Windows setup script and Windows docs
+- **install:** Add a Windows setup script and Windows docs - improvements
+- **install:** Add a Windows setup script and Windows docs - improvements
+- **install:** Add a Windows setup script and Windows docs - improvements 3
+
+### Bug Fixes
+
+- **pii:** Make overlap kind priority a total order
+- **install:** Install from the winget source only, and show installer progress
+- **install:** Reload PATH after installs so docker finds its credential helper
+
+### Documentation
+
+- Mark Docker Desktop on Windows as tested
+- Stop saying that Voidwall needs a Linux host
+
+### Tests
+
+- **eval:** Add injection false-positive harness for encoded text
+
+### Build
+
+- **deps:** Bump transformers in /crates/voidwall-ml/parity
+- **deps:** Bump memchr from 2.8.0 to 2.8.3
+- **deps:** Bump regex from 1.13.1 to 1.13.2
+- **deps:** Bump tracing-subscriber from 0.3.22 to 0.3.23
+- **deps:** Bump serde from 1.0.228 to 1.0.229
+- **deps:** Bump clap from 4.6.7 to 4.6.10
+
+### CI
+
+- **deps:** Bump taiki-e/install-action from 2.90.8 to 2.90.11
+- Test the Windows setup script on Windows PowerShell 5.1
+
+### Chores
+
+- **agents:** Use built-in code review in OpenSpec step 7
+
 ## [0.10.0] - 2026-11-30
 
 ### Features
