@@ -54,7 +54,24 @@ virt-install --connect qemu:///system --name win11-voidwall \
 - `--boot uefi` and `--tpm` meet the Windows 11 setup checks.
 - A SATA disk and an `e1000e` network card need no extra drivers.
 
-Install Windows. Then run Windows Update until it finds no more updates.
+Install Windows. Then run Windows Update until it finds no more updates. In PowerShell,
+check that `winget --version` works: on a new Windows, winget can need some minutes, or an
+update of App Installer from the Microsoft Store.
+
+Shut down the VM, and keep a copy of its disk with Windows only. Test 0 starts from it:
+
+```bash
+sudo cp --sparse=always /var/lib/libvirt/images/win11-voidwall.qcow2 \
+    /var/lib/libvirt/images/win11-windows-only.qcow2
+```
+
+To start a test from a copy, shut down the VM, and copy the file back:
+
+```bash
+virsh -c qemu:///system destroy win11-voidwall 2>/dev/null
+sudo cp --sparse=always /var/lib/libvirt/images/win11-windows-only.qcow2 \
+    /var/lib/libvirt/images/win11-voidwall.qcow2
+```
 
 ## 4. Install WSL 2, Docker Desktop, and the apps
 
@@ -66,11 +83,12 @@ Install Windows. Then run Windows Update until it finds no more updates.
    The VM has no GPU, so use small models, for example `gemma3:1b` and
    `google/gemma-3-1b`.
 
-Shut down the VM, and keep a copy of its disk. A test then starts from a clean state:
+Shut down the VM, and keep a second copy of its disk, with the apps. Tests 1 to 8 start
+from it:
 
 ```bash
 sudo cp --sparse=always /var/lib/libvirt/images/win11-voidwall.qcow2 \
-    /var/lib/libvirt/images/win11-voidwall-clean.qcow2
+    /var/lib/libvirt/images/win11-with-apps.qcow2
 ```
 
 ## 5. Test
@@ -79,7 +97,7 @@ Use the Voidwall image of the release. Type each command in the Ubuntu terminal.
 
 | # | Test | Pass when |
 |---|---|---|
-| 0 | On the clean VM disk, with no Docker Desktop and no Ollama: the [Quick setup](../windows.md#quick-setup) command. Then run it again. | It installs WSL 2, Docker Desktop, and Ollama, and its three tests pass. The second run replaces its container. |
+| 0 | From the Windows-only copy, with no WSL, Docker Desktop, or Ollama: the [Quick setup](../windows.md#quick-setup) command, as a normal user. Then run it again. | It installs WSL 2, Docker Desktop, and Ollama, and its three tests pass. The second run replaces its container. |
 | 1 | `docker info --format '{{.OSType}}'` | It prints `linux` |
 | 2 | Every step of [../quick-start.md](../quick-start.md) | Each answer is the answer that the page shows |
 | 3 | `--print-config > voidwall.toml`, then `--validate` with the file mounted | The validation passes |
