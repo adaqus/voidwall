@@ -34,7 +34,9 @@ The script asks before it installs anything. It does these steps:
 1. It checks the CPU, Windows, and the memory.
 2. If they are missing, it installs WSL 2 and Docker Desktop with winget. After the
    installation of WSL 2, restart Windows and run the script again.
-3. It starts Docker Desktop. If Docker Desktop shows its agreement, accept it.
+3. It starts Docker Desktop. When the script installs Docker Desktop, you accept the
+   Docker Subscription Service Agreement. You do not need a Docker account: if Docker
+   Desktop asks you to sign in, select Skip.
 4. It finds Ollama or the server of LM Studio. If neither runs, it can install Ollama and
    download the model `gemma3:1b`.
 5. It writes a config for that model server to `%LOCALAPPDATA%\Voidwall\voidwall.toml`,

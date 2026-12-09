@@ -66,6 +66,7 @@ $ErrorActionPreference = 'Stop'
 $script:FailMarker = 'VOIDWALL_SETUP_FAILED'
 $script:OnWindows = ($env:OS -eq 'Windows_NT')
 $script:Docker = $null
+$script:PullApproved = $false
 $script:ContainerName = 'voidwall'
 $script:SetupLabel = 'io.voidwall.setup'
 
@@ -136,10 +137,58 @@ function Get-WingetExe {
 }
 
 # Installs a package from the winget repository. The Microsoft Store source is
-# not used: it can fail, and then winget does not choose a package.
-function Install-WingetPackage([string]$Id) {
-    return (Invoke-Console (Get-WingetExe) @('install', '--exact', '--id', $Id, '--source', 'winget',
-        '--accept-package-agreements', '--accept-source-agreements'))
+# not used: it can fail, and then winget does not choose a package. Override
+# replaces the arguments that winget gives to the installer.
+function Install-WingetPackage([string]$Id, [string]$Override = '') {
+    $a = @('install', '--exact', '--id', $Id, '--source', 'winget',
+        '--accept-package-agreements', '--accept-source-agreements')
+    if ($Override -ne '') { $a += @('--override', $Override) }
+    $code = Invoke-Console (Get-WingetExe) $a
+    Update-SessionPath
+    return $code
+}
+
+# Adds a folder to PATH of this PowerShell session and of the programs that it
+# starts. It does not change PATH of Windows.
+function Add-SessionPath([string]$Dir) {
+    $parts = @($env:Path -split ';' | Where-Object { $_ -ne '' })
+    if ($parts -notcontains $Dir) { $env:Path = "$Dir;$env:Path" }
+}
+
+# An installer adds its folders to PATH of Windows, and only new windows get
+# them. This reads PATH of Windows again, and adds the new folders to this
+# session.
+function Update-SessionPath {
+    if (-not $script:OnWindows) { return }
+    $saved = @([Environment]::GetEnvironmentVariable('Path', 'Machine'),
+        [Environment]::GetEnvironmentVariable('Path', 'User')) -join ';'
+    foreach ($dir in @($saved -split ';' | Where-Object { $_ -ne '' })) {
+        $expanded = [Environment]::ExpandEnvironmentVariables($dir)
+        $parts = @($env:Path -split ';' | Where-Object { $_ -ne '' })
+        if ($parts -notcontains $expanded) { $env:Path = "$env:Path;$expanded" }
+    }
+}
+
+# Minimizes the window that the Ollama app opens after its installation. The
+# installer always starts the app, and the app has no option to start hidden.
+# Ollama keeps running in the tray.
+function Hide-OllamaWindow([int]$Seconds) {
+    if (-not $script:OnWindows) { return }
+    if (-not ('VoidwallSetup.Window' -as [type])) {
+        Add-Type -Namespace VoidwallSetup -Name Window -MemberDefinition `
+            '[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);'
+    }
+    $deadline = (Get-Date).AddSeconds($Seconds)
+    while ((Get-Date) -lt $deadline) {
+        foreach ($p in @(Get-Process -Name 'ollama app' -ErrorAction SilentlyContinue)) {
+            if ($p.MainWindowHandle -ne [IntPtr]::Zero) {
+                [void][VoidwallSetup.Window]::ShowWindow($p.MainWindowHandle, 6)
+                Write-Info 'Ollama opened its window. The script minimized it: Ollama runs in the tray.'
+                return
+            }
+        }
+        Start-Sleep -Milliseconds 500
+    }
 }
 
 function Get-CurlExe {
@@ -223,8 +272,15 @@ function Find-Docker {
     $c = Get-Command docker -CommandType Application -ErrorAction SilentlyContinue
     if ($c) { return @($c)[0].Path }
     if ($script:OnWindows) {
-        $p = Join-Path $env:ProgramFiles 'Docker\Docker\resources\bin\docker.exe'
-        if (Test-Path -LiteralPath $p) { return $p }
+        $dir = Join-Path $env:ProgramFiles 'Docker\Docker\resources\bin'
+        $p = Join-Path $dir 'docker.exe'
+        if (Test-Path -LiteralPath $p) {
+            # docker runs its helpers, such as docker-credential-desktop.exe,
+            # from PATH. A window that was open before the installation of
+            # Docker Desktop does not have this folder in PATH.
+            Add-SessionPath $dir
+            return $p
+        }
     }
     return $null
 }
@@ -268,15 +324,17 @@ function Install-Wsl {
 function Install-DockerDesktop {
     Write-Info 'Docker Desktop is not installed.'
     Write-Info 'Docker Desktop is free for personal use, and for companies with fewer than'
-    Write-Info '250 employees and less than $10 million of annual revenue.'
+    Write-Info '250 employees and less than $10 million of annual revenue. When the script'
+    Write-Info 'installs it, you accept the Docker Subscription Service Agreement:'
+    Write-Info 'https://www.docker.com/legal/docker-subscription-service-agreement/'
     if (-not (Get-WingetExe)) {
         Stop-Setup ('winget was not found. Install Docker Desktop from ' +
             'https://www.docker.com/products/docker-desktop/ and run this script again.')
     }
-    if (-not (Confirm-Action 'Install Docker Desktop now with winget?')) {
+    if (-not (Confirm-Action 'Install Docker Desktop now with winget, and accept the agreement?')) {
         Stop-Setup 'Docker Desktop is needed.'
     }
-    $code = Install-WingetPackage 'Docker.DockerDesktop'
+    $code = Install-WingetPackage 'Docker.DockerDesktop' 'install --quiet --accept-license'
     if (-not (Test-Path -LiteralPath (Get-DockerDesktopExe))) {
         Stop-Setup "The installation of Docker Desktop failed (winget exit code $code)."
     }
@@ -291,7 +349,9 @@ function Start-DockerDesktop {
         Start-Process -FilePath $exe
     }
     Write-Info 'Wait for Docker Desktop. If its window shows the Docker Subscription Service'
-    Write-Info 'Agreement, accept it. You can skip the sign-in and the survey.'
+    Write-Info 'Agreement, accept it.'
+    Write-Host '     You do not need a Docker account. If Docker Desktop asks you to sign in,' -ForegroundColor Yellow
+    Write-Host '     select Skip. If it shows a survey, select Skip.' -ForegroundColor Yellow
 }
 
 function Initialize-Docker {
@@ -387,10 +447,13 @@ function Start-OrInstallOllama {
         if (-not $script:OnWindows -or -not (Get-WingetExe)) {
             Stop-Setup 'Start Ollama or the server of LM Studio, and run this script again.'
         }
-        if (-not (Confirm-Action 'Install Ollama now with winget?')) {
+        Write-Info "The script can install Ollama, and download the model $Model (about 1 GB)."
+        Write-Info "$Model is small, and runs without a GPU."
+        if (-not (Confirm-Action "Install Ollama and download $Model now?")) {
             Stop-Setup ('Start Ollama, or start the server of LM Studio on port 1234, ' +
                 'and run this script again.')
         }
+        $script:PullApproved = $true
         $code = Install-WingetPackage 'Ollama.Ollama'
         $app = Get-OllamaAppExe
         if (-not $app) { Stop-Setup "The installation of Ollama failed (winget exit code $code)." }
@@ -399,6 +462,7 @@ function Start-OrInstallOllama {
     if (-not (Wait-Server { Test-Ollama } 60)) {
         Stop-Setup 'Ollama did not start within 60 seconds.'
     }
+    Hide-OllamaWindow 20
 }
 
 function Get-OllamaModels {
@@ -450,9 +514,11 @@ function Select-ModelServer {
         Write-Ok "Ollama answers on $(Get-ServerUrl 11434)"
         $models = @(Get-OllamaModels)
         if ($models.Count -eq 0) {
-            Write-Info "Ollama has no model. $Model is small, and runs without a GPU."
-            if (-not (Confirm-Action "Download $Model now? It is about 1 GB.")) {
-                Stop-Setup "Download a model, for example: ollama pull $Model"
+            if (-not $script:PullApproved) {
+                Write-Info "Ollama has no model. $Model is small, and runs without a GPU."
+                if (-not (Confirm-Action "Download $Model now? It is about 1 GB.")) {
+                    Stop-Setup "Download a model, for example: ollama pull $Model"
+                }
             }
             Write-Info "Downloading $Model. This can take some minutes."
             $body = (@{ model = $Model; stream = $false } | ConvertTo-Json -Compress)
