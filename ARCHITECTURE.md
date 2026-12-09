@@ -737,7 +737,12 @@ outside the project.
 
 ## 6. Platform
 
-Linux only. Do not add platform-conditional code for another operating system.
+The binary runs on Linux only. Do not add platform-conditional code for another operating
+system.
+
+The Docker image also runs in Docker Desktop on Windows with the WSL 2 backend
+(`docs/windows.md`). That needs no Windows code: the binary runs on Linux, inside the WSL 2
+virtual machine. `install/windows.ps1` sets it up.
 
 Rust edition 2024. Vectorscan is a native dependency.
 
