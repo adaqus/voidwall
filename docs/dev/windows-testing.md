@@ -6,6 +6,18 @@ virtual machine on a
 Linux host with KVM. Do it before a release that changes `windows.md` or a recipe that it
 names, and once a quarter, because Docker Desktop changes.
 
+CI tests the parts of `install/windows.ps1` that do not need Docker. The workflow
+`.github/workflows/windows.yml` runs on a Windows runner when the script,
+`docker/voidwall-image.toml`, or the workflow changes. It parses the script with Windows
+PowerShell 5.1 and PowerShell 7, runs PSScriptAnalyzer with
+`install/tests/PSScriptAnalyzerSettings.psd1`, and runs the Pester 5 tests in
+`install/tests/` on Windows PowerShell 5.1. The tests that need Windows skip in `pwsh` on
+Linux. To run the tests on Linux, use a `pwsh` that has curl and Pester 5:
+
+```bash
+pwsh -NoProfile -c 'Invoke-Pester install/tests -Output Detailed'
+```
+
 ## What the host needs
 
 | | Requirement | Check |
