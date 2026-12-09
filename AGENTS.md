@@ -61,6 +61,11 @@ Proxy documentation lives under `docs/`.
 
 Only Linux is supported. Do not add platform-conditional code for other operating systems.
 
+The Docker image also runs in Docker Desktop on Windows with the WSL 2 backend
+(`docs/windows.md`). That needs no Windows code: the binary still runs on Linux, inside
+the WSL 2 virtual machine. `install/windows.ps1` automates the setup on Windows. It runs
+Docker, winget, and HTTP requests only, and works with Windows PowerShell 5.1.
+
 The minimum CPU is x86-64-v3 (Intel Haswell or later, any AMD Ryzen), set by the linked
 ONNX Runtime. The binary checks it from `.preinit_array` in `crates/voidwall/src/main.rs`,
 before any static constructor runs, and refuses to start below it. Keep that check in the

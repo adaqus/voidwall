@@ -1,7 +1,8 @@
 # Quick Start
 
 This page runs the image with its own config and sends two test messages. You need
-Docker on a Linux host with an x86-64-v3 CPU. See [hardware.md](hardware.md).
+Docker on a Linux host with an x86-64-v3 CPU. See [hardware.md](hardware.md). On
+Windows, first do the steps in [windows.md](windows.md).
 
 ## 1. Start Voidwall
 
