@@ -118,16 +118,28 @@ function Invoke-Native([string]$Exe, [string[]]$ArgList) {
     }
 }
 
-# Runs a program with its output on the console, and returns its exit code.
-function Invoke-Visible([string]$Exe, [string[]]$ArgList) {
-    $previous = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    try {
-        & $Exe @ArgList | Out-Host
-        return $LASTEXITCODE
-    } finally {
-        $ErrorActionPreference = $previous
-    }
+# Runs a program in this console window, and returns its exit code. The
+# program writes to the console itself: PowerShell does not decode its output,
+# so progress bars show correctly.
+function Invoke-Console([string]$Exe, [string[]]$ArgList) {
+    $quoted = @($ArgList | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } })
+    $p = Start-Process -FilePath $Exe -ArgumentList $quoted -NoNewWindow -PassThru
+    $null = $p.Handle
+    $p.WaitForExit()
+    return $p.ExitCode
+}
+
+function Get-WingetExe {
+    $c = Get-Command winget -CommandType Application -ErrorAction SilentlyContinue
+    if ($c) { return @($c)[0].Path }
+    return $null
+}
+
+# Installs a package from the winget repository. The Microsoft Store source is
+# not used: it can fail, and then winget does not choose a package.
+function Install-WingetPackage([string]$Id) {
+    return (Invoke-Console (Get-WingetExe) @('install', '--exact', '--id', $Id, '--source', 'winget',
+        '--accept-package-agreements', '--accept-source-agreements'))
 }
 
 function Get-CurlExe {
@@ -257,15 +269,14 @@ function Install-DockerDesktop {
     Write-Info 'Docker Desktop is not installed.'
     Write-Info 'Docker Desktop is free for personal use, and for companies with fewer than'
     Write-Info '250 employees and less than $10 million of annual revenue.'
-    if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
+    if (-not (Get-WingetExe)) {
         Stop-Setup ('winget was not found. Install Docker Desktop from ' +
             'https://www.docker.com/products/docker-desktop/ and run this script again.')
     }
     if (-not (Confirm-Action 'Install Docker Desktop now with winget?')) {
         Stop-Setup 'Docker Desktop is needed.'
     }
-    $code = Invoke-Visible 'winget' @('install', '--exact', '--id', 'Docker.DockerDesktop',
-        '--accept-package-agreements', '--accept-source-agreements')
+    $code = Install-WingetPackage 'Docker.DockerDesktop'
     if (-not (Test-Path -LiteralPath (Get-DockerDesktopExe))) {
         Stop-Setup "The installation of Docker Desktop failed (winget exit code $code)."
     }
@@ -373,15 +384,14 @@ function Start-OrInstallOllama {
         Start-Process -FilePath $app
     } else {
         Write-Info 'Neither Ollama nor LM Studio runs on this PC.'
-        if (-not $script:OnWindows -or -not (Get-Command winget -ErrorAction SilentlyContinue)) {
+        if (-not $script:OnWindows -or -not (Get-WingetExe)) {
             Stop-Setup 'Start Ollama or the server of LM Studio, and run this script again.'
         }
         if (-not (Confirm-Action 'Install Ollama now with winget?')) {
             Stop-Setup ('Start Ollama, or start the server of LM Studio on port 1234, ' +
                 'and run this script again.')
         }
-        $code = Invoke-Visible 'winget' @('install', '--exact', '--id', 'Ollama.Ollama',
-            '--accept-package-agreements', '--accept-source-agreements')
+        $code = Install-WingetPackage 'Ollama.Ollama'
         $app = Get-OllamaAppExe
         if (-not $app) { Stop-Setup "The installation of Ollama failed (winget exit code $code)." }
         if (-not (Test-Ollama)) { Start-Process -FilePath $app }
@@ -514,7 +524,7 @@ function Write-Config([hashtable]$Server) {
     Write-Step 'Voidwall config'
 
     Write-Info "Pulling $Image"
-    $code = Invoke-Visible $script:Docker @('pull', $Image)
+    $code = Invoke-Console $script:Docker @('pull', $Image)
     if ($code -ne 0) { Stop-Setup "docker pull $Image failed." }
 
     # The config has non-ASCII comments. Read the output of docker as UTF-8.
