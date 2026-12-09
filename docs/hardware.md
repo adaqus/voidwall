@@ -17,7 +17,7 @@ message such as:
 error: this CPU is below the minimum x86-64-v3; missing features: avx2, fma
 ```
 
-> **Not tested yet:** Docker Desktop on macOS and on Windows. On a Mac with Apple
+> **Not tested yet:** Docker Desktop on macOS. On a Mac with Apple
 > silicon, Docker runs the amd64 image under emulation, and the emulated CPU can be
 > below x86-64-v3.
 

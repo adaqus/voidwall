@@ -47,7 +47,7 @@ More topics come later. Add a page to the index when you add it to `docs/`.
    recipe that was not tested end to end, such as the AnythingLLM desktop app, carries a
    "not tested yet" notice.
 7. A platform that was not tested carries a "not tested yet" notice. Today that is Docker
-   Desktop on macOS and on Windows.
+   Desktop on macOS.
 8. Update the docs in the same change as the behavior they describe.
 9. Use only fake data in examples: `example.com` addresses, invented names, and invented
    numbers. A doc never holds a real detected value.

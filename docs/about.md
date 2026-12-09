@@ -80,7 +80,8 @@ Known limits:
   connect to `https://` upstreams: see
   [HTTPS upstreams](configuration.md#https-upstreams).
 - Streaming (SSE) is inspected only on routes with `format = "openai-chat"`.
-- Docker Desktop on macOS and on Windows is not tested yet. See [hardware.md](hardware.md).
+- Docker Desktop on macOS is not tested yet. See [hardware.md](hardware.md). For Windows,
+  see [windows.md](windows.md).
 
 Until version 1.0, a release can change the configuration format, the HTTP API, or the
 metrics. [CHANGELOG.md](../CHANGELOG.md) marks each such change with **BREAKING**. Pin

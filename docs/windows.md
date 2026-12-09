@@ -4,8 +4,7 @@ On Windows, Voidwall runs in Docker Desktop with the WSL 2 backend. The image is
 Linux image. WSL 2 runs it in a Linux virtual machine on your real CPU, with no
 emulation.
 
-> **Not tested yet:** Docker Desktop on Windows. The steps below are not yet tested end
-> to end.
+> **Tested on Windows 11.**
 
 ## What you need
 
