@@ -1,0 +1,73 @@
+name: Windows
+
+# Tests install/windows.ps1, the setup script for Windows, on Windows
+# PowerShell 5.1. It runs only when the script, the image config that the
+# script edits, or this workflow changes. The Docker of GitHub-hosted Windows
+# runners runs only Windows containers, so the setup itself is tested by hand:
+# see docs/dev/windows-testing.md.
+on:
+  push:
+    branches: ['**']
+    paths:
+      - install/**
+      - docker/voidwall-image.toml
+      - .github/workflows/windows.yml
+  pull_request:
+    paths:
+      - install/**
+      - docker/voidwall-image.toml
+      - .github/workflows/windows.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Actions are pinned to commit SHAs; the comment names the ref they came from.
+jobs:
+  setup-script:
+    runs-on: windows-2025
+    concurrency:
+      group: windows-${{ github.ref }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Windows PowerShell 5.1 has Pester 3.4 built in. The tests need Pester 5.
+      - name: Install Pester and PSScriptAnalyzer
+        shell: powershell
+        run: |
+          Install-Module Pester -RequiredVersion 5.7.1 -Repository PSGallery -Scope CurrentUser -Force -SkipPublisherCheck
+          Install-Module PSScriptAnalyzer -RequiredVersion 1.24.0 -Repository PSGallery -Scope CurrentUser -Force
+
+      # The tests parse the script with Windows PowerShell 5.1. This step parses
+      # it with PowerShell 7 too.
+      - name: Parse with PowerShell 7
+        shell: pwsh
+        run: |
+          $tokens = $null
+          $errors = $null
+          $null = [System.Management.Automation.Language.Parser]::ParseFile(
+            (Join-Path $PWD 'install/windows.ps1'), [ref]$tokens, [ref]$errors)
+          foreach ($e in $errors) {
+            "::error file=install/windows.ps1,line=$($e.Extent.StartLineNumber)::$($e.Message)"
+          }
+          if ($errors) { exit 1 }
+
+      - name: PSScriptAnalyzer
+        shell: powershell
+        run: |
+          Import-Module PSScriptAnalyzer -RequiredVersion 1.24.0
+          $found = @(Invoke-ScriptAnalyzer -Path install/windows.ps1 `
+            -Settings install/tests/PSScriptAnalyzerSettings.psd1)
+          $found | Format-Table RuleName, Severity, Line, Message -AutoSize -Wrap | Out-String -Width 200
+          if ($found.Count -gt 0) { exit 1 }
+
+      - name: Pester on Windows PowerShell 5.1
+        shell: powershell
+        run: |
+          Import-Module Pester -RequiredVersion 5.7.1
+          $config = New-PesterConfiguration
+          $config.Run.Path = 'install/tests'
+          $config.Run.Exit = $true
+          $config.Output.Verbosity = 'Detailed'
+          Invoke-Pester -Configuration $config
