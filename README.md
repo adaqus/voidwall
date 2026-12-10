@@ -33,6 +33,28 @@ Until 1.0, a release can change the configuration, the API, or the metrics, and
 
 ## Quick Start
 
+### Windows
+
+Run in Windows PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/adaqus/voidwall/main/install/windows.ps1 | iex
+```
+
+The script installs if not present: WSL 2, Docker Desktop, Ollama + gemma3:1b
+(optionally). Then it starts Voidwall and sends it a test message. Point your app at it:
+
+```text
+Base URL   http://localhost:8082/v1
+API key    any text, for example not-used
+Model      gemma3:1b
+```
+
+Windows 11 x64 only (no Arm). See [docs/windows.md](docs/windows.md) for the setup by
+hand, memory, update, and uninstall.
+
+### Linux
+
 ```bash
 docker run --rm -p 8083:8083 -p 9090:9090 ghcr.io/adaqus/voidwall
 ```
