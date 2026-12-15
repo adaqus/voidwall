@@ -3,6 +3,34 @@
 All notable changes to Voidwall. Each section lists the conventional commits of
 one release, grouped by type.
 
+## [0.12.0] - 2026-12-15
+
+### Features
+
+- **guards:** Add intra_op_threads so one long input runs on several cores per model session
+
+### Documentation
+
+- **readme:** Add a Windows quick start before the Linux one
+- **backlog:** Add the local verdict cache, ahead of the L1 gate
+
+### Build
+
+- **deps:** Bump memchr from 2.8.3 to 2.8.4
+- **deps:** Bump serde_json from 1.0.154 to 1.0.157
+- **deps:** Bump rcgen from 0.14.10 to 0.14.12
+- **deps:** Bump crc32fast from 1.5.5 to 1.5.6
+- **deps:** Bump transformers in /crates/voidwall-ml/parity
+- **deps:** Move upstream TLS to the aws-lc-rs provider
+
+### CI
+
+- **deps:** Bump taiki-e/install-action from 2.90.11 to 2.90.16
+
+### Chores
+
+- Caveman skill
+
 ## [0.11.0] - 2026-12-09
 
 ### Features
