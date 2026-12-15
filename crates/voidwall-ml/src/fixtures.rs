@@ -666,6 +666,7 @@ mod tests {
             overlap_tokens: None,
             max_body_size: NonZeroUsize::new(1 << 20).unwrap(),
             workers: NonZeroUsize::MIN,
+            intra_op_threads: NonZeroUsize::MIN,
         };
         load(runtime(), &settings)
             .unwrap()

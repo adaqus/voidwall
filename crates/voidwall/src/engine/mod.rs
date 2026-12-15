@@ -173,6 +173,7 @@ impl Engine {
                 guard,
                 config.max_body_size,
                 config.effective_model_threads(name, cpus),
+                config.effective_model_intra_op_threads(name, cpus),
             )?));
         }
         Ok(engine)
@@ -2763,6 +2764,7 @@ enabled = true
             "injection",
             &config.guards["injection"],
             config.max_body_size,
+            std::num::NonZeroUsize::MIN,
             std::num::NonZeroUsize::MIN,
         )
         .expect("guard should build");

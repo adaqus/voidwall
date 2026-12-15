@@ -3032,6 +3032,7 @@ dependencies = [
  "tempfile",
  "test-case",
  "tokenizers",
+ "voidwall-ml",
 ]
 
 [[package]]

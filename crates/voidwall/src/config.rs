@@ -706,6 +706,12 @@ pub struct ModelGuardConfig {
     /// can name the guard.
     pub threads: Option<usize>,
 
+    /// Intra-op threads of each worker session. Absent means half the guard's
+    /// CPU share; see [`AppConfig::effective_model_intra_op_threads`]. At
+    /// least 1 when set, with no upper limit. Independent of `threads`, and
+    /// not counted in the thread total that warns.
+    pub intra_op_threads: Option<usize>,
+
     /// The finding kinds the guard can report. For `text_classifier`, exactly
     /// one entry, naming class 1 of the model's two outputs.
     ///
@@ -1410,9 +1416,26 @@ impl AppConfig {
         self.guards[name]
             .threads
             .and_then(NonZeroUsize::new)
+            .unwrap_or_else(|| self.model_cpu_share(cpus))
+    }
+
+    /// The intra-op threads of each worker session of the model guard `name`,
+    /// given `cpus` available CPUs: the configured `intra_op_threads`, or half
+    /// the guard's CPU share, at least 1.
+    pub fn effective_model_intra_op_threads(&self, name: &str, cpus: usize) -> NonZeroUsize {
+        // Validation rejects `intra_op_threads = 0`, so a set value is never
+        // replaced.
+        self.guards[name]
+            .intra_op_threads
+            .and_then(NonZeroUsize::new)
             .unwrap_or_else(|| {
-                NonZeroUsize::new(cpus / self.guards.len()).unwrap_or(NonZeroUsize::MIN)
+                NonZeroUsize::new(self.model_cpu_share(cpus).get() / 2).unwrap_or(NonZeroUsize::MIN)
             })
+    }
+
+    /// One model guard's even share of `cpus` CPUs, at least 1.
+    fn model_cpu_share(&self, cpus: usize) -> NonZeroUsize {
+        NonZeroUsize::new(cpus / self.guards.len()).unwrap_or(NonZeroUsize::MIN)
     }
 
     /// The sum of every model guard's threads, given `cpus` available CPUs.
@@ -1847,6 +1870,12 @@ impl AppConfig {
             if guard.threads == Some(0) {
                 return Err(Error::Config(format!(
                     "guards.{name}.threads: must be >= 1",
+                )));
+            }
+
+            if guard.intra_op_threads == Some(0) {
+                return Err(Error::Config(format!(
+                    "guards.{name}.intra_op_threads: must be >= 1",
                 )));
             }
 
@@ -4554,11 +4583,36 @@ labels = ["PROMPT_INJECTION", "HATE_SPEECH"]
         assert!(msg.contains('9') && msg.contains('8'), "got: {msg}");
     }
 
+    #[test_case("intra_op_threads = 2", Some(2) ; "set")]
+    #[test_case("", None ; "absent")]
+    fn intra_op_threads_parse(line: &str, expected: Option<usize>) {
+        let config = parse(&model_guard_with(line)).expect("should be valid");
+        assert_eq!(config.guards["injection"].intra_op_threads, expected);
+    }
+
+    #[test]
+    fn zero_intra_op_threads_are_rejected_naming_the_key() {
+        let err = parse(&model_guard_with("intra_op_threads = 0")).expect_err("zero must fail");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("guards.injection.intra_op_threads"),
+            "must name the guard and the key, got: {msg}"
+        );
+    }
+
     /// `n` model guards, each with `threads` set when given.
     fn with_model_guards(threads: &[Option<usize>]) -> AppConfig {
+        let lines: Vec<String> = threads
+            .iter()
+            .map(|t| t.map(|t| format!("threads = {t}")).unwrap_or_default())
+            .collect();
+        with_model_guard_lines(&lines.iter().map(String::as_str).collect::<Vec<_>>())
+    }
+
+    /// One model guard per entry of `lines`, with that entry as extra keys.
+    fn with_model_guard_lines(lines: &[&str]) -> AppConfig {
         let mut sections = String::new();
-        for (i, t) in threads.iter().enumerate() {
-            let line = t.map(|t| format!("threads = {t}")).unwrap_or_default();
+        for (i, line) in lines.iter().enumerate() {
             sections.push_str(&format!(
                 r#"
 [guards.g{i}]
@@ -4587,6 +4641,32 @@ labels = ["K"]
             .collect();
         assert_eq!(got, expected);
         assert_eq!(config.model_thread_total(cpus) > cpus, above);
+    }
+
+    /// Per guard, (workers, intra-op threads).
+    #[test_case(12, &["", ""], &[(6, 3), (6, 3)] ; "two guards on 12 cpus")]
+    #[test_case(4, &["", ""], &[(2, 1), (2, 1)] ; "a small share keeps one")]
+    #[test_case(12, &["threads = 2"], &[(2, 6)] ; "threads set")]
+    #[test_case(12, &["intra_op_threads = 2"], &[(12, 2)] ; "intra-op threads set")]
+    fn model_guard_intra_op_threads(cpus: usize, lines: &[&str], expected: &[(usize, usize)]) {
+        let config = with_model_guard_lines(lines);
+        let got: Vec<(usize, usize)> = config
+            .guards
+            .keys()
+            .map(|name| {
+                (
+                    config.effective_model_threads(name, cpus).get(),
+                    config.effective_model_intra_op_threads(name, cpus).get(),
+                )
+            })
+            .collect();
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn intra_op_threads_do_not_count_toward_the_thread_total() {
+        let config = with_model_guard_lines(&["threads = 4\nintra_op_threads = 4"]);
+        assert_eq!(config.model_thread_total(4), 4);
     }
 
     // --- Model guard artifacts ---

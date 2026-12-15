@@ -507,6 +507,7 @@ mod tests {
                 overlap_tokens: self.overlap,
                 max_body_size: NonZeroUsize::new(self.max_body_size).unwrap(),
                 workers: NonZeroUsize::MIN,
+                intra_op_threads: NonZeroUsize::MIN,
             };
             let mut worker = load(runtime(), &settings)
                 .unwrap()

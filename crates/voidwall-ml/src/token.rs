@@ -204,6 +204,7 @@ mod tests {
                 overlap_tokens: Some(1),
                 max_body_size: NonZeroUsize::new(self.max_body_size).unwrap(),
                 workers: NonZeroUsize::new(2).unwrap(),
+                intra_op_threads: NonZeroUsize::MIN,
             };
             load(runtime(), &settings).map(|w| w.into_tokens())
         }
@@ -312,6 +313,7 @@ mod tests {
             overlap_tokens: None,
             max_body_size: NonZeroUsize::MIN,
             workers: NonZeroUsize::MIN,
+            intra_op_threads: NonZeroUsize::MIN,
         };
         let err = load(runtime(), &settings).err().unwrap();
         assert!(
@@ -583,6 +585,7 @@ mod tests {
             overlap_tokens: Some(128),
             max_body_size: NonZeroUsize::new(1 << 20).unwrap(),
             workers: NonZeroUsize::new(workers.parse().unwrap()).unwrap(),
+            intra_op_threads: NonZeroUsize::MIN,
         };
         let mut loaded = load(runtime(), &settings).unwrap().into_tokens();
         let rss = std::fs::read_to_string("/proc/self/status")

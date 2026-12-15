@@ -38,3 +38,5 @@ test-fixtures = []
 
 [dev-dependencies]
 test-case = "3"
+# Turns on `test-fixtures` for this crate's own integration tests.
+voidwall-ml = { path = ".", features = ["test-fixtures"] }

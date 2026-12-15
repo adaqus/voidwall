@@ -36,6 +36,9 @@ pub struct LoadSettings {
     pub max_body_size: NonZeroUsize,
     /// How many sessions to load. Each is meant for one worker thread.
     pub workers: NonZeroUsize,
+    /// The intra-op threads of each session. The worker thread that runs the
+    /// session is one of them.
+    pub intra_op_threads: NonZeroUsize,
 }
 
 mod sealed {
@@ -462,19 +465,31 @@ fn read_tokenizer(settings: &LoadSettings) -> Result<(Tokenizer, i64), LoadError
     Ok((tokenizer, pad_id))
 }
 
-/// The options of every worker session: one intra-op thread, every graph
-/// optimization, CPU only.
-fn session_options(runtime: &OnnxRuntime) -> ort::Result<SessionBuilder> {
+/// The options of every worker session: `intra_op_threads` intra-op threads
+/// that never spin, every graph optimization, CPU only.
+fn session_options(
+    runtime: &OnnxRuntime,
+    intra_op_threads: NonZeroUsize,
+) -> ort::Result<SessionBuilder> {
+    // ONNX Runtime takes a C int, and `ort` casts to it: a larger count would
+    // wrap to another count instead of failing.
+    let intra_op_threads = i32::try_from(intra_op_threads.get()).map_err(|_| {
+        ort::Error::new(format!(
+            "intra_op_threads is {intra_op_threads}; ONNX Runtime takes at most {}",
+            i32::MAX
+        ))
+    })?;
     Ok(Session::builder(runtime.environment())?
-        .with_intra_threads(1)?
+        .with_intra_threads(intra_op_threads as usize)?
+        .with_intra_op_spinning(false)?
         .with_optimization_level(GraphOptimizationLevel::Level3)?)
 }
 
 /// A session of the model file as it is on disk, with a worker's options but
 /// no shared or prepacked weights, so a test can compare a worker with it.
 #[cfg(test)]
-pub(crate) fn plain_session(path: &Path) -> ort::Result<Session> {
-    session_options(crate::fixtures::runtime())?.commit_from_file(path)
+pub(crate) fn plain_session(path: &Path, intra_op_threads: NonZeroUsize) -> ort::Result<Session> {
+    session_options(crate::fixtures::runtime(), intra_op_threads)?.commit_from_file(path)
 }
 
 /// One session over the shared weights: the staged weight-free graph, every
@@ -491,7 +506,7 @@ fn new_session(
         path: settings.model_path.clone(),
         reason,
     };
-    let mut builder = session_options(runtime)
+    let mut builder = session_options(runtime, settings.intra_op_threads)
         .map_err(|e| failed(e.to_string()))?
         .with_prepacked_weights(prepacked)
         .map_err(|e| failed(e.to_string()))?;
@@ -534,6 +549,7 @@ mod tests {
             overlap_tokens: None,
             max_body_size: NonZeroUsize::new(1 << 20).unwrap(),
             workers: NonZeroUsize::new(workers).unwrap(),
+            intra_op_threads: NonZeroUsize::MIN,
         }
     }
 
@@ -549,6 +565,39 @@ mod tests {
             .unwrap()
             .into_classifiers();
         assert_eq!(workers.len(), 3);
+    }
+
+    #[test]
+    fn the_intra_op_count_does_not_change_the_output() {
+        // Longer than `max_tokens`, so the score spans several windows.
+        let text = "voidwall smoke test trigger ".repeat(6);
+        let fixture = Fixture {
+            trigger: true,
+            ..Fixture::default()
+        };
+        let score = |intra_op_threads: usize| {
+            let dir = tempfile::tempdir().unwrap();
+            let mut settings = settings(dir.path(), &fixture, 1);
+            settings.intra_op_threads = NonZeroUsize::new(intra_op_threads).unwrap();
+            let mut workers = load(runtime(), &settings).unwrap().into_classifiers();
+            workers[0].score(&text, &crate::run::uncancelled()).unwrap()
+        };
+
+        // The fixture is small, so ONNX Runtime may run it on one thread at
+        // any count. `docker/ctl parity` checks the real models at 3.
+        assert_eq!(score(3).to_bits(), score(1).to_bits());
+    }
+
+    #[test]
+    fn an_intra_op_count_onnx_runtime_cannot_take_fails_the_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = settings(dir.path(), &Fixture::default(), 1);
+        // ONNX Runtime takes a C int: this count would wrap to 0, its default.
+        settings.intra_op_threads = NonZeroUsize::new(1 << 32).unwrap();
+
+        let err = load(runtime(), &settings).err().unwrap();
+
+        assert!(matches!(err, LoadError::Session { .. }), "got: {err}");
     }
 
     #[test]

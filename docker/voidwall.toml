@@ -44,6 +44,7 @@ max_tokens = 2048
 labels = ["PROMPT_INJECTION"]   # text_classifier: one label, naming class 1
 overlap_tokens = 64             # optional; default min(128, max_tokens / 2)
 # threads = 4                   # optional; default CPUs / number of model guards
+# intra_op_threads = 3          # optional; default half of the threads default, at least 1
 
 [guards.prompt_injection.thresholds]
 PROMPT_INJECTION = 0.9

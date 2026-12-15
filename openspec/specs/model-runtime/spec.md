@@ -58,8 +58,10 @@ and in both `--config` and `--validate` modes.
 
 Loading a model SHALL produce the requested number of workers, N. A worker count of 0
 SHALL NOT be expressible in a load request. Each worker
-SHALL own one ONNX Runtime session with one intra-op thread, the CPU execution provider,
-and graph optimization level 3. The model file SHALL be read once per load, and every
+SHALL own one ONNX Runtime session with the intra-op thread count the load request
+names, the CPU execution provider, and graph optimization level 3. An intra-op thread
+count of 0 SHALL NOT be expressible in a load request. For the same input, a worker's
+output SHALL NOT depend on its intra-op thread count. The model file SHALL be read once per load, and every
 weight it holds SHALL be given to all N sessions from that one read, so the N sessions
 share one copy of the weights and one copy of the packed weights. The graph each session
 parses SHALL carry no data for any weight of 1 KiB or more, except a weight that feeds a
@@ -100,6 +102,18 @@ SHALL be needed.
 - **WHEN** a model has a weight of 1 KiB or more whose only path into the graph is a node
   whose inputs are all weights
 - **THEN** the graph handed to each session keeps that weight's data, and the load succeeds
+
+#### Scenario: Each session runs the requested intra-op threads
+
+- **WHEN** a model is loaded with N = 2 and an intra-op thread count of 3
+- **THEN** each of the 2 sessions runs inference on 3 intra-op threads
+
+#### Scenario: The intra-op thread count does not change the output
+
+- **WHEN** a fixture model is loaded once with 1 and once with 3 intra-op threads, and
+  both workers score the same input
+- **THEN** every output of the worker at 3 intra-op threads equals the output of the
+  worker at 1, bit for bit
 
 ### Requirement: Only built adapters load
 

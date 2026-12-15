@@ -123,6 +123,7 @@ must not be `pii`, `hidden_context`, or `invisible_text`. See [guards/model-guar
 | `guards.<name>.max_tokens` | integer, at least 10 | Required | The longest input the model gets, in tokens. A longer input is cut into windows that overlap. |
 | `guards.<name>.overlap_tokens` | integer | `128`, at most `max_tokens / 2` | The tokens that two windows next to each other share. At most `max_tokens / 2`. |
 | `guards.<name>.threads` | integer, at least 1 | See the description | The threads that run the model, one model session each. Default: the CPU count divided by the number of model guards, at least 1. |
+| `guards.<name>.intra_op_threads` | integer, at least 1 | See the description | The threads that each model session uses for one input, so one message finishes sooner. The thread of the session is one of them. Default: half of the `threads` default, at least 1, also when `threads` is set. Set `1` to use less CPU for each message. The startup warning about model threads does not count these threads. |
 | `guards.<name>.labels` | array of strings | Required | The kinds that the guard can report. The list must not be empty or repeat a label. A `text_classifier` takes exactly one label, for class 1 of the model. A `token_classifier` takes the model's own type names. |
 | `guards.<name>.thresholds` | table, label to number | `{}` | The lowest score that gives a finding, for each label, from 0 to 1. A label with no threshold reports nothing. Each key must be in `labels`. |
 | `guards.<name>.validate_as` | table, label to array of strings | None | `token_classifier` only. For each label, the PII kinds that a span must pass a check of, such as `PAYMENT_CARD = ["CREDIT_CARD"]`. A span that fails is dropped. |
@@ -286,6 +287,7 @@ Each rule fails with the `[semantic]` tag and names the guard:
 | A `validate_as` name that is not a PII kind | `guards.<name>.validate_as.<label>: '<kind>' is not a PII kind` |
 | A `validate_as` kind with no check that can reject a value | `guards.<name>.validate_as.<label>: '<kind>' has no validator that can reject a value, so it would accept every span` |
 | `threads = 0` | `guards.<name>.threads: must be >= 1` |
+| `intra_op_threads = 0` | `guards.<name>.intra_op_threads: must be >= 1` |
 | An `overlap_tokens` above `max_tokens / 2` | `guards.<name>: overlap_tokens is <n>; it must be at most max_tokens / 2 = <bound>` |
 | A `max_tokens` below 10 | `guards.<name>.max_tokens: is <n>; the minimum is 10` |
 | A `thresholds` key that is not in `labels` | `guards.<name>.thresholds: '<kind>' is absent from labels, so it names a kind this guard does not declare` |

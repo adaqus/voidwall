@@ -124,6 +124,7 @@ fn check_classifier(dir: &Path, name: &str, json: &[u8]) -> Vec<String> {
         overlap_tokens: Some(reference.overlap),
         max_body_size: NonZeroUsize::new(1 << 20).unwrap(),
         workers: NonZeroUsize::MIN,
+        intra_op_threads: NonZeroUsize::MIN,
     };
     let mut worker = load(runtime(), &settings)
         .unwrap_or_else(|e| panic!("{name}: {e}"))
@@ -231,6 +232,7 @@ fn check_tokens(dir: &Path, name: &str, json: &[u8]) -> Vec<String> {
         overlap_tokens: Some(reference.overlap),
         max_body_size: NonZeroUsize::new(1 << 20).unwrap(),
         workers: NonZeroUsize::MIN,
+        intra_op_threads: NonZeroUsize::MIN,
     };
     let mut worker = load(runtime(), &settings)
         .unwrap_or_else(|e| panic!("{name}: {e}"))
@@ -360,13 +362,15 @@ fn check_int8(dir: &Path) -> Vec<String> {
         overlap_tokens: Some(reference.overlap),
         max_body_size: NonZeroUsize::new(1 << 20).unwrap(),
         workers: NonZeroUsize::MIN,
+        intra_op_threads: NonZeroUsize::MIN,
     };
     let mut worker = load(runtime(), &settings)
         .unwrap_or_else(|e| panic!("{name}: {e}"))
         .into_tokens()
         .pop()
         .unwrap();
-    let mut plain = plain_session(&settings.model_path).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let mut plain = plain_session(&settings.model_path, settings.intra_op_threads)
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
 
     let mut failures = Vec::new();
     let mut windows = 0;
