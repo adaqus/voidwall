@@ -11,7 +11,7 @@ The order of items doesn't determine order of implementation.
 - [ ] OpenAI Responses format (`/v1/responses`)
 - [ ] Anthropic Messages format (`/v1/messages`)
 - [ ] Streaming (SSE) on generic routes
-- [ ] Verdict cache
+- [ ] Local verdict cache (`backlog.md` 1.18)
 - [ ] Distributed verdict cache
 - [ ] Allowlists
 - [ ] n8n node
