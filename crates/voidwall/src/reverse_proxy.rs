@@ -224,7 +224,7 @@ fn add_ca_bundle(roots: &mut RootCertStore, path: &Path) -> Result<(), String> {
 /// has no off switch. ALPN offers `h2` and `http/1.1`.
 fn upstream_client(roots: RootCertStore) -> Result<UpstreamClient, Error> {
     let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .map_err(|e| Error::Config(format!("reverse_proxy: upstream TLS: {e}")))?
