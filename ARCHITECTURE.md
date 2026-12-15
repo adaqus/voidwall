@@ -123,8 +123,9 @@ through unbuffered.
 Each distinct upstream has one pooling client, in `reverse_proxy::UpstreamClients`.
 `server::run` builds them before the reverse proxy listener binds, because they read every
 `upstream_ca_path`: a bundle that does not load stops the start. An `https` upstream gets
-rustls on the ring provider, the system roots plus the route's bundle, and ALPN `h2` and
-`http/1.1`. An `http` upstream gets plain HTTP/1.1. Verification has no off switch, and a
+rustls on the aws-lc-rs provider, which offers post-quantum key exchange first, the system
+roots plus the route's bundle, and ALPN `h2` and `http/1.1`. An `http` upstream gets plain
+HTTP/1.1. Verification has no off switch, and a
 TLS failure is an upstream failure: 502 and `reason="upstream_error"`. Validation makes
 the routes of one upstream agree on the bundle, so the upstream string alone keys the
 client.
