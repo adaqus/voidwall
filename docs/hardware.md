@@ -44,6 +44,11 @@ By default a model guard takes the CPU count divided by the number of model guar
 its threads. The CPU count follows a limit such as `docker run --cpus`. Set
 `guards.<name>.threads` to fix it. See [configuration.md](configuration.md).
 
+Each model session also uses more threads for one input: by default half of the
+`threads` default, at least 1. With the image config on 12 CPUs, that is 3. A long
+message finishes sooner, but it uses more CPU. Set `guards.<name>.intra_op_threads = 1`
+to use less CPU for each message.
+
 ## Disk
 
 | What | Size |

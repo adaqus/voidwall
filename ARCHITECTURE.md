@@ -668,9 +668,9 @@ It carries a tier name for that reason: nothing in it is a base layer for the mo
 crate, and a name suggesting otherwise would misdescribe the dependency.
 
 `voidwall_ml::load(&LoadSettings)` turns one model guard's model into N workers. Each
-worker owns one ONNX Runtime session with one intra-op thread, so a worker serves one OS
-thread; `voidwall`'s model guard owns those threads and their channels, as the PII guard
-owns `ScannerPool`'s.
+worker owns one ONNX Runtime session with the guard's intra-op threads, spinning off, and
+the worker thread is one of them; `voidwall`'s model guard owns the worker threads and
+their channels, as the PII guard owns `ScannerPool`'s.
 The N sessions share one copy of the weights: the `.onnx` file is memory-mapped and decoded
 once without copying its weight bytes, each initializer is copied once into a tensor every
 session takes as an override, and one `PrepackedWeights` container holds the packed copies

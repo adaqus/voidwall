@@ -285,7 +285,7 @@ warning would name nothing. Validate mode SHALL NOT log it.
 A guard an operator configures SHALL be declared under `[guards.<name>]`, where `<name>`
 is operator-supplied. The section SHALL carry everything one guard needs to run one model:
 `adapter`, `model_path`, `tokenizer_path`, `max_tokens`, `labels`, and `thresholds`. It
-MAY carry `threads`, `overlap_tokens`, `class`, and, for `token_classifier`, `validate_as`.
+MAY carry `threads`, `intra_op_threads`, `overlap_tokens`, `class`, and, for `token_classifier`, `validate_as`.
 A `token_classifier` section SHALL carry `config_path`, the model's `config.json`; a
 `text_classifier` section SHALL NOT carry `config_path`.
 
@@ -871,3 +871,57 @@ NOT accept `scan_view`.
 
 - **WHEN** `[builtin_guards.hidden_context]` sets `scan_view = true`
 - **THEN** the schema rejects the file
+
+### Requirement: A model guard sets the intra-op threads of its sessions
+
+`intra_op_threads` SHALL set the intra-op thread count of every worker session of the
+model guard. It SHALL be an integer of at least 1, with no upper limit; `0` SHALL fail
+validation at startup with an error that names the guard and the key.
+
+When `intra_op_threads` is absent, the count SHALL be half the guard's CPU share, rounded
+down, and at least 1. The CPU share SHALL be the available parallelism divided by the
+number of configured model guards, rounded down, and at least 1.
+
+`intra_op_threads` and `threads` SHALL be independent: neither one's value SHALL change
+the other's default. The startup warning about the sum of model guard threads SHALL count
+`threads` only, never `intra_op_threads`.
+
+#### Scenario: Intra-op threads are set
+
+- **WHEN** a model guard sets `intra_op_threads = 2`
+- **THEN** each of its worker sessions runs on 2 intra-op threads
+
+#### Scenario: Intra-op threads are absent with two model guards
+
+- **WHEN** the available parallelism is 12, two model guards are configured, and neither
+  sets `intra_op_threads`
+- **THEN** each guard's sessions run on 3 intra-op threads
+
+#### Scenario: A small CPU share keeps one intra-op thread
+
+- **WHEN** the available parallelism is 4, two model guards are configured, and neither
+  sets `intra_op_threads`
+- **THEN** each guard's sessions run on 1 intra-op thread
+
+#### Scenario: Setting threads does not change the intra-op default
+
+- **WHEN** the available parallelism is 12, one model guard is configured with
+  `threads = 2`, and it does not set `intra_op_threads`
+- **THEN** the guard runs 2 workers, each on 6 intra-op threads
+
+#### Scenario: Setting intra-op threads does not change the threads default
+
+- **WHEN** the available parallelism is 12, one model guard is configured with
+  `intra_op_threads = 2`, and it does not set `threads`
+- **THEN** the guard runs 12 workers, each on 2 intra-op threads
+
+#### Scenario: Zero intra-op threads fail validation
+
+- **WHEN** a model guard sets `intra_op_threads = 0`
+- **THEN** startup fails with an error naming `guards.<name>.intra_op_threads`
+
+#### Scenario: Intra-op threads do not count toward the thread warning
+
+- **WHEN** the available parallelism is 4 and one model guard sets `threads = 4` and
+  `intra_op_threads = 4`
+- **THEN** the proxy logs no warning about the model guard thread total, and starts

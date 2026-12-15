@@ -320,14 +320,16 @@ pub(crate) struct ModelGuard {
 }
 
 impl ModelGuard {
-    /// Load the guard's model into `threads` workers and start one thread per
-    /// worker. A load failure names the guard and stops the start.
+    /// Load the guard's model into `threads` workers, each session on
+    /// `intra_op_threads` intra-op threads, and start one thread per worker. A
+    /// load failure names the guard and stops the start.
     pub(crate) fn new(
         runtime: &OnnxRuntime,
         name: &str,
         config: &ModelGuardConfig,
         max_body_size: usize,
         threads: NonZeroUsize,
+        intra_op_threads: NonZeroUsize,
     ) -> Result<Self, Error> {
         let config_error = |detail: String| Error::Config(format!("guards.{name}: {detail}"));
         let max_body_size = NonZeroUsize::new(max_body_size)
@@ -341,6 +343,7 @@ impl ModelGuard {
             overlap_tokens: config.overlap_tokens,
             max_body_size,
             workers: threads,
+            intra_op_threads,
         };
 
         let started = Instant::now();
@@ -349,6 +352,7 @@ impl ModelGuard {
         info!(
             guard = name,
             threads = threads.get(),
+            intra_op_threads = intra_op_threads.get(),
             elapsed_ms = started.elapsed().as_millis() as u64,
             "model guard loaded"
         );
@@ -482,6 +486,7 @@ mod tests {
             max_tokens: 16,
             overlap_tokens: None,
             threads: None,
+            intra_op_threads: None,
             labels: vec![KIND.into()],
             thresholds: threshold
                 .map(|t| BTreeMap::from([(KIND.to_owned(), t)]))
@@ -507,6 +512,7 @@ mod tests {
             &config(dir, fixture, threshold),
             1_048_576,
             NonZeroUsize::new(2).unwrap(),
+            NonZeroUsize::MIN,
         )
         .expect("the fixture loads")
     }
@@ -660,6 +666,7 @@ mod tests {
             &config(dir.path(), trigger_fixture(), Some(0.9)),
             8,
             NonZeroUsize::MIN,
+            NonZeroUsize::MIN,
         )
         .unwrap();
         let long = format!("{MARKER} ").repeat(10);
@@ -682,6 +689,7 @@ mod tests {
             "injection",
             &config,
             1_048_576,
+            NonZeroUsize::MIN,
             NonZeroUsize::MIN,
         )
         .err()
@@ -729,6 +737,7 @@ mod tests {
             "injection",
             &config(dir, fixture, Some(0.9)),
             1_048_576,
+            NonZeroUsize::MIN,
             NonZeroUsize::MIN,
         )
         .expect("the slow fixture loads")
@@ -887,6 +896,7 @@ mod tests {
                 max_tokens: 16,
                 overlap_tokens: None,
                 threads: None,
+                intra_op_threads: None,
                 labels: owned(self.labels),
                 thresholds: self
                     .thresholds
@@ -911,6 +921,7 @@ mod tests {
                 "pii_ml",
                 &self.config(dir),
                 1_048_576,
+                NonZeroUsize::MIN,
                 NonZeroUsize::MIN,
             )
             .expect("the token fixture loads")
@@ -1102,9 +1113,16 @@ mod tests {
         let path = config.config_path.clone().unwrap();
         std::fs::write(&path, br#"{ "label2id": {} }"#).unwrap();
 
-        let err = ModelGuard::new(runtime(), "pii_ml", &config, 1_048_576, NonZeroUsize::MIN)
-            .err()
-            .expect("a config without id2label must fail");
+        let err = ModelGuard::new(
+            runtime(),
+            "pii_ml",
+            &config,
+            1_048_576,
+            NonZeroUsize::MIN,
+            NonZeroUsize::MIN,
+        )
+        .err()
+        .expect("a config without id2label must fail");
 
         let msg = err.to_string();
         assert!(msg.contains("guards.pii_ml"), "got: {msg}");
