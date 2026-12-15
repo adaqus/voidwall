@@ -226,6 +226,26 @@ regex guard found before 2a, passes. This loss was accepted on 2026-11-26 to kee
   the scan view, as 2a does for a body.
 - Decide in the proposal whether `+` in a query string decodes to a space.
 
+### 1.18 Local verdict cache
+
+Agent requests re-send about 96% of their parts turn over turn, so every guard scans the
+same `system`, `tools[]` and old messages again on each request. The research
+(`voidwall-internal/research/detection-architecture.md` § 7 G,
+`scan-surface-justification.md` § 6) plans an in-process cache in the `Engine` that is
+keyed by the content hash of a `Unit`, so a repeated part costs one hash lookup.
+
+Decided on 2026-12-15: the verdict cache comes first. The L1 gate is not planned for the
+near future, so the cache is the first stage after decode, in front of the interest
+filter and the guards.
+
+- Decide in the proposal what an entry holds, what the version part of the key covers
+  (guard configuration, model artifacts), whether an entry is per unit or per unit and
+  guard, whether a unit's `label` is part of the key, and the size limit and eviction.
+- Decide in the proposal what is stored for a unit whose guards were abandoned by a block,
+  or that met a scanner failure or a limit violation.
+
+The distributed verdict cache is a separate item in `TODO.md`.
+
 ---
 
 ## 2. Test gaps
