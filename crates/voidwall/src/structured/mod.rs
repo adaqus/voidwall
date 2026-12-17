@@ -181,6 +181,14 @@ impl EditMap {
         }
     }
 
+    /// Each edit as `[view, raw, view_len, raw_len]`, in order. For the
+    /// verdict cache key, which must tell two maps apart.
+    pub(crate) fn positions(&self) -> impl ExactSizeIterator<Item = [usize; 4]> + '_ {
+        self.edits()
+            .iter()
+            .map(|e| [e.view, e.raw, e.view_len, e.raw_len])
+    }
+
     /// Whether `self` and `other` hold the same shared edits.
     #[cfg(test)]
     pub(crate) fn shares_with(&self, other: &EditMap) -> bool {

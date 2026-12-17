@@ -162,6 +162,35 @@ Monitor via admin `/metrics` endpoint:
 - `voidwall_errors_total` — should stay at 0
 - Latency p99 — should stay stable, not drift upward
 
+### 8. Growing Chat (Verdict Cache)
+
+**What it measures**: what the verdict cache saves on a chat that a client sends again,
+whole, on each turn, and how much memory the cache adds.
+
+Setup: the dev stack (`docker/ctl start`) with its default guards, including the model
+guards, and an `openai-chat` route on `/v1/chat/completions`. Two configs differ only in
+`[verdict_cache]`: `growing_chat_cache_on.toml` and `growing_chat_cache_off.toml`. Each
+virtual user sends a chat that grows by one user turn and one assistant turn per request,
+up to `MAX_TURNS`, and then starts a new chat with new text. The messages hold no PII
+and no injection, so every request is forwarded.
+
+```bash
+docker/ctl start crates/voidwall/benches/configs/growing_chat_cache_on.toml
+k6 run crates/voidwall/benches/k6/growing_chat.js
+docker/ctl stop
+docker/ctl start crates/voidwall/benches/configs/growing_chat_cache_off.toml
+k6 run crates/voidwall/benches/k6/growing_chat.js
+```
+
+Read for each run:
+- p50 and p95 of `growing_chat_latency`
+- CPU and RSS of the `voidwall` container (`docker stats`)
+- The hit ratio, which the script prints at the end from
+  `voidwall_verdict_cache_lookups_total`. With the cache off it prints `n/a`.
+
+The RSS of the cache-on run should grow by no more than about
+`verdict_cache.max_size_mib` over the cache-off run.
+
 ---
 
 ## Running
@@ -205,6 +234,8 @@ benches/configs/scanner_threads_1.toml
 benches/configs/scanner_threads_2.toml
 benches/configs/scanner_threads_4.toml
 benches/configs/scanner_threads_8.toml
+benches/configs/growing_chat_cache_on.toml
+benches/configs/growing_chat_cache_off.toml
 ```
 
 ---

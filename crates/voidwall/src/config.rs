@@ -159,6 +159,11 @@ pub struct AppConfig {
     /// `stream_holdback_bytes`.
     #[serde(default)]
     pub stream_scan_bytes: StreamScan,
+
+    /// The in-process store of each guard's findings for a request unit, so a
+    /// unit that a client sends again is not scanned again.
+    #[serde(default)]
+    pub verdict_cache: VerdictCacheConfig,
 }
 
 impl Default for AppConfig {
@@ -179,12 +184,76 @@ impl Default for AppConfig {
             stream_holdback_bytes: StreamHoldback::default(),
             stream_context_bytes: StreamContext::default(),
             stream_scan_bytes: StreamScan::default(),
+            verdict_cache: VerdictCacheConfig::default(),
         }
     }
 }
 
 fn default_shutdown_timeout_secs() -> u64 {
     30
+}
+
+/// The `[verdict_cache]` section (design D7 of `local-verdict-cache`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerdictCacheConfig {
+    /// Whether the engine keeps and reuses verdicts. On by default.
+    #[serde(default = "default_verdict_cache_enabled")]
+    pub enabled: bool,
+
+    /// The most memory the cache may hold, in MiB.
+    #[serde(default)]
+    pub max_size_mib: VerdictCacheSize,
+}
+
+impl Default for VerdictCacheConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_verdict_cache_enabled(),
+            max_size_mib: VerdictCacheSize::default(),
+        }
+    }
+}
+
+fn default_verdict_cache_enabled() -> bool {
+    true
+}
+
+/// The capacity of the verdict cache, in whole MiB from 1 to
+/// [`VerdictCacheSize::MAX_MIB`]. The upper bound is the largest value whose
+/// size in bytes fits in a `u64`, so [`VerdictCacheSize::as_bytes`] cannot
+/// overflow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "u64")]
+pub struct VerdictCacheSize(u64);
+
+impl VerdictCacheSize {
+    pub const MAX_MIB: u64 = (1 << 44) - 1;
+
+    pub fn as_bytes(self) -> u64 {
+        self.0 << 20
+    }
+}
+
+impl Default for VerdictCacheSize {
+    fn default() -> Self {
+        Self(64)
+    }
+}
+
+impl TryFrom<u64> for VerdictCacheSize {
+    type Error = String;
+
+    fn try_from(mib: u64) -> Result<Self, Self::Error> {
+        if (1..=Self::MAX_MIB).contains(&mib) {
+            Ok(Self(mib))
+        } else {
+            Err(format!(
+                "max_size_mib must be from 1 to {}, got {mib}",
+                Self::MAX_MIB
+            ))
+        }
+    }
 }
 
 /// The limit on one upstream exchange, in whole seconds from 1 to
@@ -2182,6 +2251,68 @@ listen = "0.0.0.0:8083"
         let toml = format!("upstream_timeout_secs = {value}\n{}", minimal_toml());
         let msg = parse(&toml).unwrap_err().to_string();
         assert!(msg.contains("upstream_timeout_secs"), "got: {msg}");
+    }
+
+    // --- Verdict cache ---
+
+    #[test]
+    fn verdict_cache_is_on_with_64_mib_without_its_section() {
+        let config = parse(&minimal_toml()).unwrap();
+        assert!(config.verdict_cache.enabled);
+        assert_eq!(config.verdict_cache.max_size_mib.as_bytes(), 64 << 20);
+    }
+
+    #[test]
+    fn verdict_cache_can_be_turned_off() {
+        let toml = format!("{}\n[verdict_cache]\nenabled = false\n", minimal_toml());
+        let config = parse(&toml).unwrap();
+        assert!(!config.verdict_cache.enabled);
+    }
+
+    #[test_case(1 ; "lower bound")]
+    #[test_case(256 ; "custom size")]
+    #[test_case(VerdictCacheSize::MAX_MIB ; "largest size")]
+    fn verdict_cache_size_inside_the_range_is_accepted(mib: u64) {
+        let toml = format!(
+            "{}\n[verdict_cache]\nmax_size_mib = {mib}\n",
+            minimal_toml()
+        );
+        let config = parse(&toml).unwrap();
+        assert!(config.verdict_cache.enabled);
+        assert_eq!(config.verdict_cache.max_size_mib.as_bytes(), mib << 20);
+    }
+
+    #[test]
+    fn verdict_cache_largest_size_is_2_pow_44_minus_1() {
+        assert_eq!(VerdictCacheSize::MAX_MIB, 17_592_186_044_415);
+        assert_eq!(
+            VerdictCacheSize::try_from(VerdictCacheSize::MAX_MIB)
+                .unwrap()
+                .as_bytes(),
+            u64::MAX - ((1 << 20) - 1)
+        );
+    }
+
+    #[test_case("0", "max_size_mib" ; "zero")]
+    #[test_case("17592186044416", "max_size_mib" ; "above the largest")]
+    #[test_case("-1", "max_size_mib" ; "negative")]
+    #[test_case("\"64\"", "max_size_mib" ; "a string")]
+    #[test_case("1.5", "max_size_mib" ; "a float")]
+    fn verdict_cache_size_outside_the_range_is_rejected(value: &str, named: &str) {
+        let toml = format!(
+            "{}\n[verdict_cache]\nmax_size_mib = {value}\n",
+            minimal_toml()
+        );
+        let msg = parse(&toml).unwrap_err().to_string();
+        assert!(msg.contains(named), "got: {msg}");
+    }
+
+    #[test]
+    fn verdict_cache_rejects_an_unknown_key() {
+        let toml = format!("{}\n[verdict_cache]\nttl_secs = 60\n", minimal_toml());
+        let msg = parse(&toml).unwrap_err().to_string();
+        assert!(msg.contains("unknown field"), "got: {msg}");
+        assert!(msg.contains("ttl_secs"), "got: {msg}");
     }
 
     // --- Guard surface (1.2) ---
@@ -4888,6 +5019,7 @@ labels = ["K"]
                 ("http_api.scan", fields::<RouteSwitch>()),
                 ("http_api.litellm", fields::<RouteSwitch>()),
                 ("admin", fields::<AdminConfig>()),
+                ("verdict_cache", fields::<VerdictCacheConfig>()),
             ]
         }
 

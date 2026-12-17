@@ -29,7 +29,10 @@ Reports what the guards find in the body. It forwards nothing.
 - The body is the content to scan. There is no JSON envelope.
 - `Content-Type` sets how the body is read: JSON, CSV, and TSV value by value, other
   types as text. The type must be in `content_types`.
-- Every enabled guard runs, and the API waits for each of them.
+- Every enabled guard runs, and the API waits for each of them. A guard does not run
+  again on a request unit whose findings the
+  [verdict cache](configuration.md#verdict-cache-verdict_cache) keeps. The answer is the
+  same.
 
 ```bash
 curl -s localhost:8083/v1/scan -H 'content-type: text/plain' \
@@ -150,7 +153,9 @@ The status, the body, and the headers of a block cannot be changed.
 
 The proxy answers as soon as one guard finds something, and it stops the other guards.
 So `kinds` holds the kinds of the guards that ended first. The example above lists only
-`EMAIL`, while `/v1/scan` lists `EMAIL` and `EMAIL_ADDRESS` for the same text.
+`EMAIL`, while `/v1/scan` lists `EMAIL` and `EMAIL_ADDRESS` for the same text. When the
+findings that the [verdict cache](configuration.md#verdict-cache-verdict_cache) keeps
+block a request, no guard runs, and `kinds` holds only the kept kinds.
 
 On an `openai-chat` stream in `holdback` mode, a detection after the first byte cannot
 change the status. Voidwall then sends one `data:` event with the same error body and

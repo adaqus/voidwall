@@ -37,8 +37,12 @@ image. Its `invisible_text` guard holds no data of its own. `pii` is the [regex 
 | 12, regex `pii` guard only | None | 280 MiB | 290 MiB |
 
 "After load" is after 48 requests of 16 KB of text, 12 at a time. Plan for at least
-4 GiB with the default config. A config with fewer model guards, fewer `threads`, or a
-lower `max_tokens` needs less.
+4 GiB with the default config. The
+[verdict cache](configuration.md#verdict-cache-verdict_cache) holds up to
+`verdict_cache.max_size_mib`, 64 MiB by default, as Voidwall estimates its size. The
+estimate does not count all the memory: a full 64 MiB cache added about 104 MiB of
+resident memory in a test, so plan for about 1.6 times `max_size_mib`. A config
+with fewer model guards, fewer `threads`, or a lower `max_tokens` needs less.
 
 By default a model guard takes the CPU count divided by the number of model guards as
 its threads. The CPU count follows a limit such as `docker run --cpus`. Set

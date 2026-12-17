@@ -839,3 +839,80 @@ async fn a_duplicate_key_answers_400() {
     let resp = server.post(ROUTE, "application/json", body).await;
     assert_eq!(resp.status(), 400);
 }
+
+// ---------------------------------------------------------------------------
+// The verdict cache
+// ---------------------------------------------------------------------------
+
+/// Only the `invisible_text` guard, which no other test here enables, so its
+/// lookup samples change only by the test that reads them.
+const INVISIBLE_TEXT_ONLY: &str = "[builtin_guards.invisible_text]\n";
+
+/// The `(miss, hit)` lookups of the `invisible_text` guard.
+async fn invisible_text_lookups(server: &Server) -> (f64, f64) {
+    let mut counts = [0.0; 2];
+    for (count, result) in counts.iter_mut().zip(["miss", "hit"]) {
+        *count = server
+            .metric(
+                "voidwall_verdict_cache_lookups_total",
+                &[
+                    ("guard", "invisible_text"),
+                    ("mode", "http_api"),
+                    ("route", "global"),
+                    ("result", result),
+                ],
+            )
+            .await;
+    }
+    (counts[0], counts[1])
+}
+
+/// verdict-cache, "The LiteLLM request side twice".
+#[tokio::test]
+async fn the_request_side_twice_answers_the_same_and_hits() {
+    let _lock = METRICS.lock().await;
+    let server = Server::start_owning(INVISIBLE_TEXT_ONLY, "").await;
+    let payload = json!({
+        "input_type": "request",
+        "structured_messages": [
+            {"role": "system", "content": "Be brief."},
+            {"role": "user", "content": "Where is my order?"},
+        ],
+    });
+    let before = invisible_text_lookups(&server).await;
+
+    let first = server.verdict(&payload).await;
+    let after_first = invisible_text_lookups(&server).await;
+    let second = server.verdict(&payload).await;
+    let after_second = invisible_text_lookups(&server).await;
+
+    assert_eq!(first, second);
+    assert_eq!(first["action"], "NONE");
+    let misses = after_first.0 - before.0;
+    assert!(misses > 0.0, "the first request misses");
+    assert_eq!(after_first.1, before.1, "the first request hits nothing");
+    assert_eq!(after_second.0, after_first.0, "the second misses nothing");
+    assert_eq!(
+        after_second.1 - after_first.1,
+        misses,
+        "every miss is now a hit"
+    );
+}
+
+/// verdict-cache, "The LiteLLM response side twice".
+#[tokio::test]
+async fn the_response_side_twice_is_never_looked_up() {
+    let _lock = METRICS.lock().await;
+    let server = Server::start_owning(INVISIBLE_TEXT_ONLY, "").await;
+    let payload = json!({
+        "input_type": "response",
+        "texts": ["Your order has shipped."],
+    });
+    let before = invisible_text_lookups(&server).await;
+
+    let first = server.verdict(&payload).await;
+    let second = server.verdict(&payload).await;
+
+    assert_eq!(first, second);
+    assert_eq!(invisible_text_lookups(&server).await, before);
+}

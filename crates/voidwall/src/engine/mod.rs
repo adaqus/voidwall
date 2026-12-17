@@ -30,6 +30,7 @@ mod regex_pii;
 mod scan_view;
 pub mod unit;
 mod unit_text;
+mod verdict_cache;
 pub(crate) mod web_decode;
 
 use std::cmp::Ordering;
@@ -55,6 +56,9 @@ pub use decode::{DecodedRuns, Encoding};
 pub use finding::{Finding, FindingKind, GuardSummary, ScanResult, Span};
 pub use guard::{DetectFuture, Direction, Guard, GuardInput, Interest};
 pub use unit::{Unit, UnitContent, UnitId, UnitKind, Units};
+pub use verdict_cache::{CacheLookups, GuardLookups};
+
+use verdict_cache::{Lookup, Plan, VerdictCache};
 
 /// When the engine may stop waiting for the guards still running.
 ///
@@ -128,6 +132,8 @@ impl GuardSelection {
 /// Owns every guard and runs them over one message.
 pub struct Engine {
     guards: Vec<Box<dyn Guard>>,
+    /// `None` when `verdict_cache.enabled` is false.
+    verdict_cache: Option<VerdictCache>,
 }
 
 impl Engine {
@@ -155,7 +161,10 @@ impl Engine {
                 BUILTIN_INVISIBLE_TEXT_GUARD_NAME,
             )));
         }
-        Ok(Self { guards })
+        Ok(Self {
+            guards,
+            verdict_cache: None,
+        })
     }
 
     /// Build the built-in guards and then every model guard, in name order.
@@ -165,6 +174,7 @@ impl Engine {
     /// load failure names the guard and stops the start.
     pub fn from_config(runtime: &OnnxRuntime, config: &AppConfig) -> Result<Self, Error> {
         let mut engine = Self::new(&config.builtin_guards)?;
+        engine.verdict_cache = VerdictCache::from_config(&config.verdict_cache)?;
         let cpus = available_cpus();
         for (name, guard) in &config.guards {
             engine.guards.push(Box::new(model::ModelGuard::new(
@@ -238,7 +248,7 @@ impl Engine {
     ) -> ScanResult {
         // Apply each selected guard's declared interest. `plans` outlives the
         // futures that borrow its selections.
-        let plans: Vec<(&dyn Guard, Vec<UnitId>)> = selection
+        let mut plans: Vec<Plan<'_>> = selection
             .indices
             .iter()
             .filter_map(|&i| {
@@ -252,10 +262,26 @@ impl Engine {
                 if selected.is_empty() {
                     None
                 } else {
-                    Some((g.as_ref(), selected))
+                    Some((i, g.as_ref(), selected))
                 }
             })
             .collect();
+
+        // The verdict cache, for a request only (design D1 and D2 of
+        // `local-verdict-cache`): each plan keeps the units without a kept
+        // verdict from its guard, and the kept findings join the result.
+        let mut lookup = match (&self.verdict_cache, direction) {
+            (Some(cache), Direction::Request) => Some(Lookup::read(cache, &units, &mut plans)),
+            _ => None,
+        };
+        let mut findings = lookup.as_mut().map(Lookup::take_kept).unwrap_or_default();
+        let lookups = lookup.as_ref().map(Lookup::counts).unwrap_or_default();
+        // Kept findings that block stop the message before any view is built
+        // or any guard is called (D5).
+        if policy.blocks(&findings) {
+            findings.sort_by(canonical_order);
+            return ScanResult::new(findings).with_lookups(lookups);
+        }
 
         // Percent and entity decoding of each planned body unit, once for
         // every view that needs it.
@@ -288,7 +314,7 @@ impl Engine {
         // together costs nothing and lets them borrow the shared units instead
         // of cloning the content.
         let mut in_flight = FuturesUnordered::new();
-        for (guard, selected) in &plans {
+        for (index, guard, selected) in &plans {
             let name = guard.name();
             let read = match (guard.reads_scan_view(), &scan, &decoded) {
                 (true, Some(set), _) | (false, _, Some(set)) => set,
@@ -299,12 +325,11 @@ impl Engine {
                 selected,
                 on_error,
             });
-            in_flight.push(async move { (name, read, detect.await) });
+            in_flight.push(async move { (*index, name, selected, read, detect.await) });
         }
 
-        let mut findings = Vec::new();
         let mut first_error = None;
-        while let Some((name, read, result)) = in_flight.next().await {
+        while let Some((index, name, selected, read, result)) = in_flight.next().await {
             // A guard error does not end the scan: another guard may still
             // block. The first error is kept for the caller; a later one is
             // only logged.
@@ -321,6 +346,11 @@ impl Engine {
             };
             // Each guard's spans map through the units it read.
             map_spans(read, &mut batch);
+            // A guard that returned keeps a verdict for each of its units,
+            // in raw coordinates (D4, D5).
+            if let Some(lookup) = lookup.as_mut() {
+                lookup.keep(index, selected, &batch, &units);
+            }
             let blocks = policy.blocks(&batch);
             findings.extend(batch);
             if blocks {
@@ -330,9 +360,16 @@ impl Engine {
         // Abandon whatever is still running. Dropping a guard's future is the
         // whole signal: a model guard cancels its run on drop.
         drop(in_flight);
+        // One insert per unit with new verdicts. An abandoned guard or one
+        // that failed added none.
+        if let Some(lookup) = lookup {
+            lookup.write();
+        }
 
         findings.sort_by(canonical_order);
-        ScanResult::with_error(findings, first_error).with_decoded_runs(decoded_runs)
+        ScanResult::with_error(findings, first_error)
+            .with_decoded_runs(decoded_runs)
+            .with_lookups(lookups)
     }
 
     /// Release the guards, then say so.
@@ -349,7 +386,20 @@ impl Engine {
     /// come from configuration.
     #[cfg(test)]
     pub(crate) fn with_guards(guards: Vec<Box<dyn Guard>>) -> Self {
-        Self { guards }
+        Self {
+            guards,
+            verdict_cache: None,
+        }
+    }
+
+    /// The same engine with a verdict cache of `bytes`. Tests only.
+    #[cfg(test)]
+    pub(crate) fn with_verdict_cache(mut self, bytes: u64) -> Self {
+        self.verdict_cache = Some(VerdictCache::with_capacity(
+            bytes,
+            verdict_cache::Secret::for_test(),
+        ));
+        self
     }
 }
 
@@ -360,9 +410,9 @@ type UnitSet = (Arc<[Unit]>, Vec<(UnitId, decode::KeptRun)>);
 /// and D6 of `decode-percent-entities`): a body unit that a planned guard
 /// selected and that the decoding changes. `None` for every other unit. It is
 /// computed once per unit, whichever views read it.
-fn web_units(units: &[Unit], plans: &[(&dyn Guard, Vec<UnitId>)]) -> Vec<Option<UnitContent>> {
+fn web_units(units: &[Unit], plans: &[Plan<'_>]) -> Vec<Option<UnitContent>> {
     let mut wanted = vec![false; units.len()];
-    for (_, selected) in plans {
+    for (_, _, selected) in plans {
         for id in selected {
             wanted[id.index()] = true;
         }
@@ -414,11 +464,11 @@ fn response_set(units: &[Unit], web: Vec<Option<UnitContent>>) -> Option<Arc<[Un
 fn unit_set(
     units: &Arc<[Unit]>,
     web: &[Option<UnitContent>],
-    plans: &[(&dyn Guard, Vec<UnitId>)],
+    plans: &[Plan<'_>],
     scan: bool,
 ) -> Option<UnitSet> {
     let mut wanted = vec![false; units.len()];
-    for (guard, selected) in plans {
+    for (_, guard, selected) in plans {
         if guard.reads_scan_view() == scan {
             for id in selected {
                 wanted[id.index()] = true;
@@ -1759,11 +1809,7 @@ enabled = true
     }
 
     /// The unit set of one view of a request, as [`Engine::guard`] builds it.
-    fn view_set(
-        units: &Arc<[Unit]>,
-        plans: &[(&dyn Guard, Vec<UnitId>)],
-        scan: bool,
-    ) -> Option<UnitSet> {
+    fn view_set(units: &Arc<[Unit]>, plans: &[Plan<'_>], scan: bool) -> Option<UnitSet> {
         unit_set(units, &web_units(units, plans), plans, scan)
     }
 
@@ -1775,10 +1821,10 @@ enabled = true
         let view = TestGuard::new("view", "EMAIL").reading_the_view();
         let hidden = plain_body("a\u{AD}b");
         let all = vec![UnitId(0)];
-        assert!(view_set(&hidden, &[(&raw as &dyn Guard, all.clone())], true).is_none());
+        assert!(view_set(&hidden, &[(0, &raw as &dyn Guard, all.clone())], true).is_none());
         let clean = plain_body("zażółć \u{1F600}");
-        assert!(view_set(&clean, &[(&view as &dyn Guard, all.clone())], true).is_none());
-        assert!(view_set(&hidden, &[(&view as &dyn Guard, all)], true).is_some());
+        assert!(view_set(&clean, &[(0, &view as &dyn Guard, all.clone())], true).is_none());
+        assert!(view_set(&hidden, &[(0, &view as &dyn Guard, all)], true).is_some());
     }
 
     /// The plain text of a unit of a set.
@@ -1797,7 +1843,8 @@ enabled = true
         units.push_body(UnitContent::text("a\u{AD}b".into()));
         units.push_query("c\u{AD}d".into());
         let units = units.into_shared();
-        let (set, _) = view_set(&units, &[(&view as &dyn Guard, vec![UnitId(1)])], true).unwrap();
+        let (set, _) =
+            view_set(&units, &[(0, &view as &dyn Guard, vec![UnitId(1)])], true).unwrap();
         assert_eq!(unit_text(&set[1]), "cd");
         assert!(
             unit_text(&set[0]).is_empty(),
@@ -1849,7 +1896,7 @@ enabled = true
         let raw = TestGuard::new("raw", "EMAIL");
         let all = vec![UnitId(0)];
         let plans =
-            |units: &Arc<[Unit]>| view_set(units, &[(&raw as &dyn Guard, all.clone())], false);
+            |units: &Arc<[Unit]>| view_set(units, &[(0, &raw as &dyn Guard, all.clone())], false);
         assert!(plans(&plain_body("plain text, no run")).is_none());
         let random = b64(
             &[0x9f, 0x92, 0x96, 0xff, 0x01, 0x80, 0xc3, 0x28, 0xfe],
@@ -2290,7 +2337,7 @@ enabled = true
         let all = vec![UnitId(0)];
         let text = plain_body("100% of a+b &amp c &#64 %ZZ &notaname;");
         for (guard, scan) in [(&raw, false), (&view, true)] {
-            let plans = [(guard as &dyn Guard, all.clone())];
+            let plans = [(0, guard as &dyn Guard, all.clone())];
             assert!(web_units(&text, &plans)[0].is_none());
             assert!(view_set(&text, &plans, scan).is_none(), "scan = {scan}");
             assert!(view_set(&plain_body("a%40b"), &plans, scan).is_some());
@@ -2306,7 +2353,7 @@ enabled = true
         let units = plain_body("a%40b");
         let given = [Some(UnitContent::text("given".into()))];
         for (guard, scan) in [(&raw, false), (&view, true)] {
-            let plans = [(guard as &dyn Guard, vec![UnitId(0)])];
+            let plans = [(0, guard as &dyn Guard, vec![UnitId(0)])];
             let (set, _) = unit_set(&units, &given, &plans, scan).unwrap();
             assert_eq!(unit_text(&set[0]), "given", "scan = {scan}");
         }
@@ -2435,7 +2482,8 @@ enabled = true
     fn a_key_path_is_not_decoded() {
         let raw = TestGuard::new("raw", "EMAIL");
         let units = json_body(br#"{"a%40b": "c%40d"}"#);
-        let (set, _) = view_set(&units, &[(&raw as &dyn Guard, vec![UnitId(0)])], false).unwrap();
+        let (set, _) =
+            view_set(&units, &[(0, &raw as &dyn Guard, vec![UnitId(0)])], false).unwrap();
         let UnitContent::Structured { fragments } = &set[0].content else {
             unreachable!()
         };
@@ -2531,7 +2579,7 @@ enabled = true
     #[test]
     fn no_response_set_is_built_when_nothing_decodes() {
         let guard = TestGuard::new("raw", "EMAIL");
-        let plans = [(&guard as &dyn Guard, vec![UnitId(0)])];
+        let plans = [(0, &guard as &dyn Guard, vec![UnitId(0)])];
         let clean = plain_body("100% &amp %ZZ");
         assert!(response_set(&clean, web_units(&clean, &plans)).is_none());
         let encoded = plain_body("a&#64;b");
@@ -2557,8 +2605,8 @@ enabled = true
         let decoded = TestGuard::new("decoded", "EMAIL");
         let view = TestGuard::new("view", "EMAIL").reading_the_view();
         let plans = [
-            (&decoded as &dyn Guard, vec![UnitId(0)]),
-            (&view as &dyn Guard, vec![UnitId(0)]),
+            (0, &decoded as &dyn Guard, vec![UnitId(0)]),
+            (1, &view as &dyn Guard, vec![UnitId(0)]),
         ];
         let web = web_units(&units, &plans);
         let web_content = web[0].as_ref().expect("the unit decodes");
@@ -2773,5 +2821,560 @@ enabled = true
         let result = run_in(&engine, plain_body(&text), Direction::Request).await;
         assert_eq!(result.decoded_runs().get(Encoding::Base64), 1);
         assert_eq!(result.decoded_runs().iter().count(), 1);
+    }
+}
+
+#[cfg(test)]
+mod verdict_cache_tests {
+    use std::time::Duration;
+
+    use super::test_guard::TestGuard;
+    use super::*;
+
+    const CACHE_BYTES: u64 = 1 << 20;
+
+    fn cached(guards: Vec<TestGuard>) -> Engine {
+        Engine::with_guards(
+            guards
+                .into_iter()
+                .map(|g| Box::new(g) as Box<dyn Guard>)
+                .collect(),
+        )
+        .with_verdict_cache(CACHE_BYTES)
+    }
+
+    /// A body unit, then one header value unit per item of `headers`.
+    fn message(body: &str, headers: &[&str]) -> Arc<[Unit]> {
+        let mut units = Units::new();
+        units.push_body(UnitContent::text(body.into()));
+        for value in headers {
+            units.push_header((*value).into());
+        }
+        units.into_shared()
+    }
+
+    async fn scan(
+        engine: &Engine,
+        units: Arc<[Unit]>,
+        guards: Option<&[&str]>,
+        direction: Direction,
+        policy: BlockPolicy,
+    ) -> ScanResult {
+        engine
+            .guard(
+                units,
+                &engine.select(guards),
+                direction,
+                policy,
+                OnError::FailOpen,
+            )
+            .await
+    }
+
+    async fn request(engine: &Engine, units: Arc<[Unit]>, policy: BlockPolicy) -> ScanResult {
+        scan(engine, units, None, Direction::Request, policy).await
+    }
+
+    /// `(guard, hits, misses)` for each guard, in plan order.
+    fn counts(result: &ScanResult) -> Vec<(String, u64, u64)> {
+        result
+            .lookups()
+            .iter()
+            .map(|l| (l.guard.to_string(), l.hits, l.misses))
+            .collect()
+    }
+
+    fn summary(result: &ScanResult) -> Vec<(UnitId, String, String, Option<Span>)> {
+        result
+            .findings()
+            .iter()
+            .map(|f| {
+                (
+                    f.unit,
+                    f.guard.to_string(),
+                    f.kind.as_str().to_owned(),
+                    f.span,
+                )
+            })
+            .collect()
+    }
+
+    // --- 3.2: reads ---
+
+    #[tokio::test]
+    async fn a_repeated_request_calls_no_guard_and_gets_the_same_result() {
+        let guard = TestGuard::new("g", "EMAIL").matching("x@y");
+        let probe = guard.probe();
+        let engine = cached(vec![guard]);
+        let units = || message("mail x@y now", &["x@y"]);
+
+        let first = request(&engine, units(), BlockPolicy::Never).await;
+        let second = request(&engine, units(), BlockPolicy::Never).await;
+
+        assert_eq!(probe.calls(), 1);
+        assert_eq!(summary(&first), summary(&second));
+        assert_eq!(first.kinds(), ["EMAIL"]);
+        assert_eq!(counts(&first), [("g".into(), 0, 2)]);
+        assert_eq!(counts(&second), [("g".into(), 2, 0)]);
+    }
+
+    #[tokio::test]
+    async fn a_partial_hit_calls_the_guard_for_its_missing_units_only() {
+        let guard = TestGuard::new("g", "EMAIL").silent();
+        let probe = guard.probe();
+        let engine = cached(vec![guard]);
+
+        request(&engine, message("turn one", &[]), BlockPolicy::Never).await;
+        let result = request(
+            &engine,
+            message("turn one", &["turn two"]),
+            BlockPolicy::Never,
+        )
+        .await;
+
+        assert_eq!(probe.calls(), 2);
+        assert_eq!(probe.seen(), [UnitId(0), UnitId(1)], "only the new unit");
+        assert_eq!(counts(&result), [("g".into(), 1, 1)]);
+    }
+
+    #[tokio::test]
+    async fn a_unit_at_another_index_is_a_hit() {
+        let guard = TestGuard::new("g", "EMAIL").matching("x@y");
+        let probe = guard.probe();
+        let engine = cached(vec![guard]);
+
+        request(&engine, message("a", &["x@y"]), BlockPolicy::Never).await;
+        let mut units = Units::new();
+        units.push_header("other".into());
+        units.push_header("x@y".into());
+        let result = request(&engine, units.into_shared(), BlockPolicy::Never).await;
+
+        assert_eq!(probe.seen(), [UnitId(0), UnitId(1), UnitId(0)]);
+        assert_eq!(
+            summary(&result),
+            [(UnitId(1), "g".into(), "EMAIL".into(), Some(Span::new(0, 3)))],
+            "the kept finding names the unit of this message"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_second_guard_on_another_selection_is_called_for_the_shared_unit() {
+        let (a, b) = (
+            TestGuard::new("a", "EMAIL").silent(),
+            TestGuard::new("b", "US_SSN").silent(),
+        );
+        let (pa, pb) = (a.probe(), b.probe());
+        let engine = cached(vec![a, b]);
+        let units = || message("shared", &[]);
+
+        scan(
+            &engine,
+            units(),
+            Some(&["a"]),
+            Direction::Request,
+            BlockPolicy::Never,
+        )
+        .await;
+        scan(
+            &engine,
+            units(),
+            Some(&["b"]),
+            Direction::Request,
+            BlockPolicy::Never,
+        )
+        .await;
+        // Both verdicts were merged into the one entry of the unit.
+        let both = request(&engine, units(), BlockPolicy::Never).await;
+
+        assert_eq!((pa.calls(), pb.calls()), (1, 1));
+        assert_eq!(counts(&both), [("a".into(), 1, 0), ("b".into(), 1, 0)]);
+    }
+
+    #[tokio::test]
+    async fn kept_findings_that_block_return_before_any_guard_is_called() {
+        let fast = TestGuard::new("fast", "EMAIL").matching("x@y");
+        let slow = TestGuard::new("slow", "US_SSN")
+            .silent()
+            .with_delay(Duration::from_secs(60));
+        let (pf, ps) = (fast.probe(), slow.probe());
+        let engine = cached(vec![fast, slow]);
+        let units = || message("x@y", &[]);
+
+        let first = request(&engine, units(), BlockPolicy::AnyFinding).await;
+        let second = request(&engine, units(), BlockPolicy::AnyFinding).await;
+
+        assert_eq!(first.kinds(), ["EMAIL"]);
+        assert_eq!(second.kinds(), ["EMAIL"]);
+        assert_eq!((pf.calls(), ps.calls()), (1, 1), "no guard on the second");
+        assert_eq!(ps.completions(), 0, "the slow guard was abandoned");
+        // The abandoned guard kept nothing: its lookup is a miss, counted
+        // although the kept block stopped the message.
+        assert_eq!(
+            counts(&second),
+            [("fast".into(), 1, 0), ("slow".into(), 0, 1)]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_kept_block_leaves_out_the_kinds_of_a_new_unit() {
+        let email = TestGuard::new("email", "EMAIL").matching("x@y");
+        let ssn = TestGuard::new("ssn", "US_SSN").matching("123-45-6789");
+        let (pe, ps) = (email.probe(), ssn.probe());
+        let engine = cached(vec![email, ssn]);
+
+        request(&engine, message("x@y", &[]), BlockPolicy::AnyFinding).await;
+        let (calls_e, calls_s) = (pe.calls(), ps.calls());
+        let result = request(
+            &engine,
+            message("x@y", &["123-45-6789"]),
+            BlockPolicy::AnyFinding,
+        )
+        .await;
+
+        assert_eq!(result.kinds(), ["EMAIL"]);
+        assert_eq!((pe.calls(), ps.calls()), (calls_e, calls_s));
+    }
+
+    #[tokio::test]
+    async fn a_kept_finding_of_an_unselected_guard_neither_blocks_nor_is_returned() {
+        let found = TestGuard::new("found", "EMAIL");
+        let clean = TestGuard::new("clean", "US_SSN").silent();
+        let pc = clean.probe();
+        let engine = cached(vec![found, clean]);
+        let units = || message("body", &[]);
+
+        scan(
+            &engine,
+            units(),
+            Some(&["found"]),
+            Direction::Request,
+            BlockPolicy::AnyFinding,
+        )
+        .await;
+        let result = scan(
+            &engine,
+            units(),
+            Some(&["clean"]),
+            Direction::Request,
+            BlockPolicy::AnyFinding,
+        )
+        .await;
+
+        assert!(!result.detected());
+        assert_eq!(pc.calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn kept_and_new_findings_merge_in_canonical_order() {
+        let make = || {
+            vec![
+                TestGuard::new("a", "EMAIL"),
+                TestGuard::new("b", "US_SSN").matching("n"),
+            ]
+        };
+        let engine = cached(make());
+        let full = message("one", &["two", "nine"]);
+
+        request(&engine, message("one", &["nine"]), BlockPolicy::Never).await;
+        let mixed = request(&engine, full.clone(), BlockPolicy::Never).await;
+        let fresh = request(
+            &Engine::with_guards(make().into_iter().map(|g| Box::new(g) as _).collect()),
+            full,
+            BlockPolicy::Never,
+        )
+        .await;
+
+        assert_eq!(counts(&mixed), [("a".into(), 2, 1), ("b".into(), 2, 1)]);
+        assert_eq!(summary(&mixed), summary(&fresh));
+        assert_eq!(mixed.kinds(), fresh.kinds());
+        assert_eq!(mixed.matches_count(), fresh.matches_count());
+    }
+
+    #[tokio::test]
+    async fn a_kept_span_in_a_structured_unit_maps_to_this_messages_offsets() {
+        let guard = TestGuard::new("g", "EMAIL").matching("x@y");
+        let probe = guard.probe();
+        let engine = cached(vec![guard]);
+        let body = |raw: &str| {
+            let fragments = crate::structured::json::flatten_json(raw.as_bytes()).unwrap();
+            let mut units = Units::new();
+            units.push_body(UnitContent::Structured { fragments });
+            units.into_shared()
+        };
+
+        let first = request(&engine, body(r#"{"m":"x@y"}"#), BlockPolicy::Never).await;
+        // The same field and value, further into the document.
+        let second = request(&engine, body(r#"{   "m":"x@y"}"#), BlockPolicy::Never).await;
+
+        assert_eq!(
+            probe.calls(),
+            1,
+            "whitespace between fields does not change the key"
+        );
+        assert_eq!(first.findings()[0].span, Some(Span::new(6, 9)));
+        assert_eq!(second.findings()[0].span, Some(Span::new(9, 12)));
+    }
+
+    /// A span found in the scan view is kept in raw coordinates and is not
+    /// mapped again on a hit.
+    #[tokio::test]
+    async fn a_span_from_the_scan_view_is_kept_in_raw_coordinates() {
+        let guard = TestGuard::new("g", "EMAIL")
+            .matching("ab")
+            .reading_the_view();
+        let probe = guard.probe();
+        let engine = cached(vec![guard]);
+        let units = || message("x a\u{AD}b", &[]);
+
+        let first = request(&engine, units(), BlockPolicy::Never).await;
+        let second = request(&engine, units(), BlockPolicy::Never).await;
+
+        assert_eq!(probe.texts(), ["x ab"], "the guard read the view once");
+        let raw = Some(Span::new(2, 2 + "a\u{AD}b".len()));
+        assert_eq!(first.findings()[0].span, raw);
+        assert_eq!(second.findings()[0].span, raw);
+    }
+
+    #[tokio::test]
+    async fn a_response_is_never_looked_up() {
+        let guard = TestGuard::new("g", "EMAIL");
+        let probe = guard.probe();
+        let engine = cached(vec![guard]);
+
+        for _ in 0..2 {
+            let result = scan(
+                &engine,
+                message("r", &[]),
+                None,
+                Direction::Response,
+                BlockPolicy::Never,
+            )
+            .await;
+            assert!(result.lookups().iter().next().is_none());
+        }
+        assert_eq!(probe.calls(), 2);
+        // Nor did a response store anything for a request to find.
+        request(&engine, message("r", &[]), BlockPolicy::Never).await;
+        assert_eq!(probe.calls(), 3);
+    }
+
+    #[tokio::test]
+    async fn the_cache_off_calls_every_guard_and_counts_nothing() {
+        let guard = TestGuard::new("g", "EMAIL");
+        let probe = guard.probe();
+        let engine = Engine::with_guards(vec![Box::new(guard)]);
+
+        for _ in 0..2 {
+            let result = request(&engine, message("b", &[]), BlockPolicy::Never).await;
+            assert!(result.lookups().iter().next().is_none());
+        }
+        assert_eq!(probe.calls(), 2);
+    }
+
+    // --- 3.4: a first scan is the same with the cache on ---
+
+    #[tokio::test]
+    async fn a_first_scan_is_the_same_with_the_cache_on() {
+        let make = || {
+            vec![
+                TestGuard::new("plain", "EMAIL").matching("jane"),
+                TestGuard::new("view", "PROMPT_INJECTION")
+                    .matching("ignore")
+                    .reading_the_view(),
+                TestGuard::new("headers", "US_SSN")
+                    .with_interest(Interest::in_kinds([UnitKind::HeaderValue])),
+            ]
+        };
+        let json = |raw: &str| {
+            let fragments = crate::structured::json::flatten_json(raw.as_bytes()).unwrap();
+            let mut units = Units::new();
+            units.push_body(UnitContent::Structured { fragments });
+            units.push_header("h".into());
+            units.into_shared()
+        };
+        let cases: Vec<Arc<[Unit]>> = vec![
+            message("jane says ig\u{AD}nore", &["jane"]),
+            bodies(&[&encoded_email(), "clean"]),
+            json(r#"{"a":"jane","b":["ig\u006eore", "x"]}"#),
+        ];
+        for policy in [BlockPolicy::Never, BlockPolicy::AnyFinding] {
+            for units in &cases {
+                let on = request(&cached(make()), units.clone(), policy).await;
+                let off_engine =
+                    Engine::with_guards(make().into_iter().map(|g| Box::new(g) as _).collect());
+                let off = request(&off_engine, units.clone(), policy).await;
+                // Under a block, which guard returns first decides the kinds.
+                if policy == BlockPolicy::Never {
+                    assert_eq!(summary(&on), summary(&off));
+                    assert_eq!(on.kinds(), off.kinds());
+                }
+                assert_eq!(on.detected(), off.detected());
+                assert_eq!(
+                    on.decoded_runs().get(Encoding::Base64),
+                    off.decoded_runs().get(Encoding::Base64)
+                );
+            }
+        }
+    }
+
+    // --- 3.3: writes ---
+
+    #[tokio::test]
+    async fn an_empty_verdict_is_kept() {
+        let guard = TestGuard::new("g", "EMAIL").silent();
+        let probe = guard.probe();
+        let engine = cached(vec![guard]);
+
+        request(
+            &engine,
+            message("clean", &["also clean"]),
+            BlockPolicy::Never,
+        )
+        .await;
+        request(
+            &engine,
+            message("clean", &["also clean"]),
+            BlockPolicy::Never,
+        )
+        .await;
+
+        assert_eq!(probe.calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_guard_error_keeps_nothing_and_the_guard_runs_again() {
+        let guard = TestGuard::new("g", "EMAIL").failing();
+        let probe = guard.probe();
+        let engine = cached(vec![guard]);
+
+        for _ in 0..2 {
+            let mut result = request(&engine, message("b", &["h"]), BlockPolicy::Never).await;
+            assert!(result.take_error().is_some());
+        }
+
+        assert_eq!(probe.calls(), 2);
+        assert_eq!(probe.seen(), [UnitId(0), UnitId(1), UnitId(0), UnitId(1)]);
+    }
+
+    #[tokio::test]
+    async fn a_failing_unit_keeps_no_verdict_for_any_unit_of_that_request() {
+        let guard = TestGuard::new("g", "EMAIL").failing_on("bad");
+        let probe = guard.probe();
+        let engine = cached(vec![guard]);
+
+        request(&engine, message("fine", &["bad"]), BlockPolicy::Never).await;
+        let mut result = request(
+            &engine,
+            message("fine", &["bad", "new"]),
+            BlockPolicy::Never,
+        )
+        .await;
+
+        assert!(result.take_error().is_some());
+        assert_eq!(
+            probe.seen(),
+            [UnitId(0), UnitId(1), UnitId(0), UnitId(1), UnitId(2)],
+            "the guard is called again for every unit, the new one too"
+        );
+    }
+
+    #[tokio::test]
+    async fn after_a_block_a_returned_guard_keeps_and_an_abandoned_one_does_not() {
+        let fast = TestGuard::new("fast", "EMAIL");
+        let slow = TestGuard::new("slow", "US_SSN")
+            .silent()
+            .with_delay(Duration::from_millis(50));
+        let (pf, ps) = (fast.probe(), slow.probe());
+        let engine = cached(vec![fast, slow]);
+
+        request(&engine, message("b", &[]), BlockPolicy::AnyFinding).await;
+        assert_eq!(ps.completions(), 0);
+        let result = request(&engine, message("b", &[]), BlockPolicy::Never).await;
+
+        assert_eq!((pf.calls(), ps.calls()), (1, 2));
+        assert_eq!(ps.completions(), 1);
+        assert_eq!(
+            counts(&result),
+            [("fast".into(), 1, 0), ("slow".into(), 0, 1)]
+        );
+    }
+
+    // --- 5.2: decoded runs ---
+
+    fn encoded_email() -> String {
+        format!(
+            "data {}",
+            test_encode::b64(b"jane.doe@example.com", false, true)
+        )
+    }
+
+    /// One body unit per item of `bodies`.
+    fn bodies(bodies: &[&str]) -> Arc<[Unit]> {
+        let mut units = Units::new();
+        for body in bodies {
+            units.push(UnitKind::Body, UnitContent::text((*body).into()));
+        }
+        units.into_shared()
+    }
+
+    #[tokio::test]
+    async fn a_unit_answered_from_the_cache_counts_no_run() {
+        let engine = cached(vec![TestGuard::new("g", "EMAIL").silent()]);
+        let units = || bodies(&[&encoded_email()]);
+
+        let first = request(&engine, units(), BlockPolicy::Never).await;
+        let second = request(&engine, units(), BlockPolicy::Never).await;
+
+        assert_eq!(first.decoded_runs().get(Encoding::Base64), 1);
+        assert_eq!(second.decoded_runs().get(Encoding::Base64), 0);
+    }
+
+    #[tokio::test]
+    async fn a_unit_that_only_some_guards_scan_again_counts_its_runs() {
+        let (a, b) = (
+            TestGuard::new("a", "EMAIL").silent(),
+            TestGuard::new("b", "US_SSN").silent(),
+        );
+        let engine = cached(vec![a, b]);
+        let units = || bodies(&[&encoded_email()]);
+
+        scan(
+            &engine,
+            units(),
+            Some(&["a"]),
+            Direction::Request,
+            BlockPolicy::Never,
+        )
+        .await;
+        let both = request(&engine, units(), BlockPolicy::Never).await;
+
+        assert_eq!(counts(&both), [("a".into(), 1, 0), ("b".into(), 0, 1)]);
+        assert_eq!(both.decoded_runs().get(Encoding::Base64), 1);
+    }
+
+    #[tokio::test]
+    async fn a_block_by_kept_findings_decodes_nothing() {
+        let make = || {
+            vec![
+                TestGuard::new("found", "EMAIL").matching("plain"),
+                TestGuard::new("other", "US_SSN").silent(),
+            ]
+        };
+        let engine = cached(make());
+        let encoded = encoded_email();
+        let second = || bodies(&["plain", &encoded]);
+
+        request(&engine, bodies(&["plain"]), BlockPolicy::AnyFinding).await;
+        let result = request(&engine, second(), BlockPolicy::AnyFinding).await;
+        let uncached = Engine::with_guards(make().into_iter().map(|g| Box::new(g) as _).collect());
+        let control = request(&uncached, second(), BlockPolicy::AnyFinding).await;
+
+        assert!(result.detected());
+        assert_eq!(result.decoded_runs().get(Encoding::Base64), 0);
+        assert_eq!(
+            control.decoded_runs().get(Encoding::Base64),
+            1,
+            "without the cache"
+        );
     }
 }

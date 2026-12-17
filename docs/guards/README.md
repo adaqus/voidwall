@@ -355,7 +355,14 @@ names and counts only.
 - `voidwall_decoded_runs_total{encoding="..."}` counts the encoded runs that Voidwall
   decoded in request bodies, by `encoding`: `base64`, `base64url`, or `hex`. A run counts
   one time, whichever views hold it, and also when the message is not blocked. Percent-
-  encoding and HTML entities do not count.
+  encoding and HTML entities do not count. A unit that every guard answers from the
+  [verdict cache](../configuration.md#verdict-cache-verdict_cache) is not decoded, so its
+  runs do not count. A request that kept findings block decodes nothing.
+- `voidwall_verdict_cache_lookups_total{guard="...",result="..."}` counts the lookups in
+  the verdict cache: one for each request unit and each selected guard that reads that
+  unit. `result` is `hit` or `miss`. A miss counts also when kept findings block the
+  request before the guard runs. Responses do not count, and nothing counts when the cache
+  is off. The hit ratio of a guard is its hits divided by its hits and misses.
 
 ## Two guards, one kind
 

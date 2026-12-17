@@ -2737,3 +2737,291 @@ async fn a_marker_written_with_long_entities_stops_after_its_first_bytes_went_ou
         "the marker's first bytes went out: {body}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// local-verdict-cache: request units are looked up, responses never
+// ---------------------------------------------------------------------------
+
+/// The PII guard on the body alone, so the only units of a request are its
+/// messages, as in metrics, "A repeated request".
+const BODY_PII: &str = "[builtin_guards.pii]\nscanner_threads = 1\n\
+                        [builtin_guards.pii.surface]\n\
+                        url_path = false\nquery_params = false\nheaders = false\n";
+
+/// The model guard of [`model_guard`], whose section names it `injection`.
+const MODEL: &str = "injection";
+
+/// Messages no guard finds anything in. The fixture model scores each 0.27.
+const TURN_A: &str = "Where is my order 4471?";
+const TURN_B: &str = "It shipped on Monday.";
+const TURN_C: &str = "Can I change the address?";
+
+/// A request of one user message per text.
+fn chat(texts: &[&str]) -> Value {
+    let messages: Vec<Value> = texts
+        .iter()
+        .map(|text| json!({"role": "user", "content": text}))
+        .collect();
+    json!({"model": "m", "messages": messages})
+}
+
+/// A proxy with an engine of its own over [`BODY_PII`] and the trigger model
+/// guard, whose one route has the path prefix `prefix`: each test names its
+/// own route, so its lookup samples are its own.
+struct Cached {
+    proxy: Proxy,
+    prefix: &'static str,
+    _models: tempfile::TempDir,
+}
+
+impl Cached {
+    async fn start(setup: Setup, upstream: &str, prefix: &'static str) -> Self {
+        let models = tempfile::tempdir().unwrap();
+        let fixture = Fixture {
+            trigger: true,
+            ..Fixture::default()
+        };
+        let guards = format!("{BODY_PII}{}", model_guard(models.path(), fixture));
+        let mut config = setup.config(upstream, &guards);
+        config.reverse_proxy.routes[0].path_prefix = prefix.to_string();
+        let engine = Arc::new(Engine::from_config(runtime(), &config).unwrap());
+        Self {
+            proxy: Proxy::start_with(config, engine).await,
+            prefix,
+            _models: models,
+        }
+    }
+
+    async fn post_raw(&self, body: String) -> reqwest::Response {
+        reqwest::Client::new()
+            .post(format!("http://{}{}", self.proxy.addr, self.prefix))
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .unwrap()
+    }
+
+    async fn post(&self, request: &Value) -> reqwest::Response {
+        self.post_raw(request.to_string()).await
+    }
+
+    /// The `(miss, hit)` lookups of `guard` on this route.
+    async fn lookups(&self, guard: &str) -> (f64, f64) {
+        let mut counts = [0.0; 2];
+        for (count, result) in counts.iter_mut().zip(["miss", "hit"]) {
+            *count = self
+                .proxy
+                .metric(
+                    "voidwall_verdict_cache_lookups_total",
+                    &[
+                        ("guard", guard),
+                        ("mode", "reverse_proxy"),
+                        ("route", self.prefix),
+                        ("result", result),
+                    ],
+                )
+                .await;
+        }
+        (counts[0], counts[1])
+    }
+
+    /// The `voidwall_pii_detections_total` sample of `kind` on this route.
+    async fn pii_detections(&self, kind: &str, direction: &str) -> f64 {
+        self.proxy
+            .metric(
+                "voidwall_pii_detections_total",
+                &[
+                    ("pii_kind", kind),
+                    ("mode", "reverse_proxy"),
+                    ("route", self.prefix),
+                    ("direction", direction),
+                ],
+            )
+            .await
+    }
+}
+
+/// verdict-cache, "The same openai-chat request twice", and metrics, "A
+/// repeated request": each message misses once per guard, then hits.
+#[tokio::test]
+async fn the_same_request_twice_hits_the_second_time() {
+    let _m = METRICS.lock().await;
+    let upstream = Upstream::clean().await;
+    let proxy = Cached::start(Setup::default(), &upstream.url, "/vc-twice").await;
+    let payload = chat(&[TURN_A, TURN_B]);
+
+    let first = proxy.post(&payload).await;
+    assert_eq!(first.status(), 200);
+    let first = first.text().await.unwrap();
+    for guard in ["pii", MODEL] {
+        assert_eq!(proxy.lookups(guard).await, (2.0, 0.0), "{guard}");
+    }
+
+    let second = proxy.post(&payload).await;
+    assert_eq!(second.status(), 200);
+    assert_eq!(second.text().await.unwrap(), first);
+    for guard in ["pii", MODEL] {
+        assert_eq!(proxy.lookups(guard).await, (2.0, 2.0), "{guard}");
+    }
+    assert_eq!(upstream.hits(), 2);
+}
+
+/// verdict-cache, "A later turn re-sends earlier messages".
+#[tokio::test]
+async fn a_later_turn_misses_on_its_new_message_only() {
+    let _m = METRICS.lock().await;
+    let upstream = Upstream::clean().await;
+    let proxy = Cached::start(Setup::default(), &upstream.url, "/vc-turn").await;
+
+    assert_eq!(proxy.post(&chat(&[TURN_A, TURN_B])).await.status(), 200);
+    assert_eq!(
+        proxy.post(&chat(&[TURN_A, TURN_B, TURN_C])).await.status(),
+        200
+    );
+
+    for guard in ["pii", MODEL] {
+        assert_eq!(proxy.lookups(guard).await, (3.0, 2.0), "{guard}");
+    }
+}
+
+/// verdict-cache, "A kept detection blocks a longer conversation" and "A kept
+/// block leaves out the kinds of a new message", and metrics, "A miss before
+/// a block by kept findings". The new message holds an IBAN, which the last
+/// request shows the guard finds on its own.
+#[tokio::test]
+async fn a_kept_block_answers_with_its_own_kinds() {
+    let _m = METRICS.lock().await;
+    let upstream = Upstream::clean().await;
+    let setup = Setup {
+        route: r#"guards = ["pii"]"#,
+        ..Setup::default()
+    };
+    let proxy = Cached::start(setup, &upstream.url, "/vc-kept-block").await;
+    let blocked = format!("Mail me at {EMAIL}");
+    let new = format!("Pay to {IBAN}");
+
+    assert_block(proxy.post(&chat(&[&blocked])).await, &["EMAIL"]).await;
+    assert_eq!(proxy.lookups("pii").await, (1.0, 0.0));
+
+    assert_block(proxy.post(&chat(&[&blocked, &new])).await, &["EMAIL"]).await;
+    assert_eq!(proxy.lookups("pii").await, (2.0, 1.0));
+    assert_eq!(proxy.lookups(MODEL).await, (0.0, 0.0), "not selected");
+    assert_eq!(proxy.pii_detections("EMAIL", "request").await, 2.0);
+    assert_eq!(proxy.pii_detections("IBAN", "request").await, 0.0);
+
+    assert_block(proxy.post(&chat(&[&new])).await, &["IBAN"]).await;
+    assert_eq!(upstream.hits(), 0);
+}
+
+/// verdict-cache, "Whitespace between fields changes".
+#[tokio::test]
+async fn whitespace_between_fields_hits() {
+    let _m = METRICS.lock().await;
+    let upstream = Upstream::clean().await;
+    let proxy = Cached::start(Setup::default(), &upstream.url, "/vc-whitespace").await;
+    let payload = chat(&[TURN_A, TURN_B]);
+
+    assert_eq!(proxy.post(&payload).await.status(), 200);
+    let pretty = serde_json::to_string_pretty(&payload).unwrap();
+    assert_ne!(pretty, payload.to_string());
+    assert_eq!(proxy.post_raw(pretty).await.status(), 200);
+
+    for guard in ["pii", MODEL] {
+        assert_eq!(proxy.lookups(guard).await, (2.0, 2.0), "{guard}");
+    }
+}
+
+/// verdict-cache, "A character written as a JSON escape": the escaped message
+/// misses, the other hits.
+#[tokio::test]
+async fn a_character_written_as_a_json_escape_misses() {
+    let _m = METRICS.lock().await;
+    let upstream = Upstream::clean().await;
+    let proxy = Cached::start(Setup::default(), &upstream.url, "/vc-escape").await;
+
+    assert_eq!(proxy.post(&chat(&[TURN_A, TURN_B])).await.status(), 200);
+    let escaped = with_raw(&chat(&[TURN_A, MARK]), MARK, &escape_some(TURN_B, "M"));
+    assert_eq!(proxy.post_raw(escaped).await.status(), 200);
+
+    for guard in ["pii", MODEL] {
+        assert_eq!(proxy.lookups(guard).await, (3.0, 1.0), "{guard}");
+    }
+}
+
+/// verdict-cache, "A message moves to another index": the message at index 0
+/// hits, the one moved from index 2 to index 1 misses.
+#[tokio::test]
+async fn a_message_moved_to_another_index_misses() {
+    let _m = METRICS.lock().await;
+    let upstream = Upstream::clean().await;
+    let proxy = Cached::start(Setup::default(), &upstream.url, "/vc-moved").await;
+
+    assert_eq!(
+        proxy.post(&chat(&[TURN_A, TURN_B, TURN_C])).await.status(),
+        200
+    );
+    assert_eq!(proxy.post(&chat(&[TURN_A, TURN_C])).await.status(), 200);
+
+    for guard in ["pii", MODEL] {
+        assert_eq!(proxy.lookups(guard).await, (4.0, 1.0), "{guard}");
+    }
+}
+
+/// verdict-cache, "The same response twice", and metrics, "A response": the
+/// response is scanned and blocked both times, and only the request's one
+/// message is looked up.
+#[tokio::test]
+async fn the_same_response_twice_is_never_looked_up() {
+    let _m = METRICS.lock().await;
+    let upstream = Upstream::json(200, RESPONSE, |r| {
+        r["choices"][0]["message"]["content"] = json!(format!("Your email is {EMAIL}"));
+    })
+    .await;
+    let proxy = Cached::start(Setup::default(), &upstream.url, "/vc-response").await;
+
+    for _ in 0..2 {
+        assert_block(proxy.post(&clean_request()).await, &["EMAIL"]).await;
+    }
+
+    assert_eq!(proxy.pii_detections("EMAIL", "response").await, 2.0);
+    for guard in ["pii", MODEL] {
+        assert_eq!(proxy.lookups(guard).await, (1.0, 1.0), "{guard}");
+    }
+}
+
+/// verdict-cache, "The same streamed response twice".
+#[tokio::test]
+async fn the_same_stream_twice_is_never_looked_up() {
+    let _m = METRICS.lock().await;
+    let upstream = Upstream::sse(recorded_with(&[content(&format!("Mail {EMAIL}"))])).await;
+    let proxy = Cached::start(Setup::default(), &upstream.url, "/vc-stream").await;
+
+    for _ in 0..2 {
+        assert_block(proxy.post(&stream_request()).await, &["EMAIL"]).await;
+    }
+
+    assert_eq!(proxy.pii_detections("EMAIL", "response").await, 2.0);
+    for guard in ["pii", MODEL] {
+        assert_eq!(proxy.lookups(guard).await, (1.0, 1.0), "{guard}");
+    }
+}
+
+/// verdict-cache, "The cache is turned off", and metrics: no lookup is
+/// counted when the cache is off.
+#[tokio::test]
+async fn a_cache_turned_off_counts_no_lookup() {
+    let _m = METRICS.lock().await;
+    let upstream = Upstream::clean().await;
+    let setup = Setup::top("[verdict_cache]\nenabled = false\n");
+    let proxy = Cached::start(setup, &upstream.url, "/vc-off").await;
+    let payload = chat(&[TURN_A, TURN_B]);
+
+    for _ in 0..2 {
+        assert_eq!(proxy.post(&payload).await.status(), 200);
+    }
+
+    for guard in ["pii", MODEL] {
+        assert_eq!(proxy.lookups(guard).await, (0.0, 0.0), "{guard}");
+    }
+}

@@ -5,7 +5,7 @@ use prometheus::{
 };
 
 use crate::config::{AppConfig, BUILTIN_PII_GUARD_NAME, GuardClass};
-use crate::engine::{DecodedRuns, ScanResult};
+use crate::engine::{CacheLookups, DecodedRuns, ScanResult};
 
 /// The bucket bounds of [`REQUEST_DURATION_SECONDS`] in seconds: the crate
 /// defaults up to 10, then up to 300 for a long upstream exchange.
@@ -102,6 +102,18 @@ lazy_static! {
             "Total encoded runs decoded for the guards, by encoding"
         ),
         &["mode", "route", "direction", "encoding"]
+    )
+    .unwrap();
+
+    /// Verdict cache lookups, one per request unit and selected guard
+    /// interested in it, by `result` (`hit` or `miss`). A response is never
+    /// looked up, so the family has no `direction`.
+    pub static ref VERDICT_CACHE_LOOKUPS_TOTAL: IntCounterVec = register_int_counter_vec!(
+        opts!(
+            "voidwall_verdict_cache_lookups_total",
+            "Total verdict cache lookups, by guard and result"
+        ),
+        &["guard", "mode", "route", "result"]
     )
     .unwrap();
 
@@ -259,6 +271,20 @@ pub fn inc_decoded_runs(mode: &str, route: &str, direction: &str, runs: DecodedR
         DECODED_RUNS_TOTAL
             .with_label_values(&[mode, route, direction, encoding.as_str()])
             .inc_by(count);
+    }
+}
+
+/// Record the verdict cache lookups of one request. A guard with no hit, or
+/// no miss, leaves that series untouched.
+pub fn inc_verdict_cache_lookups(mode: &str, route: &str, lookups: &CacheLookups) {
+    for lookup in lookups.iter() {
+        for (result, count) in [("hit", lookup.hits), ("miss", lookup.misses)] {
+            if count > 0 {
+                VERDICT_CACHE_LOOKUPS_TOTAL
+                    .with_label_values(&[&lookup.guard, mode, route, result])
+                    .inc_by(count);
+            }
+        }
     }
 }
 
@@ -581,6 +607,55 @@ labels = ["PERSON_NAME"]
             [get("base64"), get("base64url"), get("hex")],
             [before[0] + 1, before[1], before[2] + 2]
         );
+    }
+
+    #[test]
+    fn inc_verdict_cache_lookups_counts_hits_and_misses_by_guard() {
+        use crate::engine::GuardLookups;
+        let route = "/test-verdict-cache";
+        let get = |guard: &str, result: &str| {
+            VERDICT_CACHE_LOOKUPS_TOTAL
+                .with_label_values(&[guard, "reverse_proxy", route, result])
+                .get()
+        };
+        let before = [
+            get("pii", "hit"),
+            get("pii", "miss"),
+            get("model", "hit"),
+            get("model", "miss"),
+        ];
+        let lookups = CacheLookups::from(vec![
+            GuardLookups {
+                guard: "pii".into(),
+                hits: 2,
+                misses: 1,
+            },
+            GuardLookups {
+                guard: "model".into(),
+                hits: 0,
+                misses: 3,
+            },
+        ]);
+        inc_verdict_cache_lookups("reverse_proxy", route, &lookups);
+        assert_eq!(
+            [
+                get("pii", "hit"),
+                get("pii", "miss"),
+                get("model", "hit"),
+                get("model", "miss")
+            ],
+            [before[0] + 2, before[1] + 1, before[2], before[3] + 3]
+        );
+        let family = prometheus::gather()
+            .into_iter()
+            .find(|f| f.name() == "voidwall_verdict_cache_lookups_total")
+            .expect("the family is registered");
+        let labels: Vec<&str> = family.get_metric()[0]
+            .get_label()
+            .iter()
+            .map(|l| l.name())
+            .collect();
+        assert_eq!(labels, ["guard", "mode", "result", "route"]);
     }
 
     #[test]

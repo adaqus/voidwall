@@ -184,14 +184,14 @@ async fn metrics_endpoint_carries_the_guard_families() {
 }
 
 /// metrics, "Prometheus scrapes a running proxy": with one sample of each,
-/// the scrape carries the ten application families, each with its label set,
+/// the scrape carries the eleven application families, each with its label set,
 /// and no other `voidwall_` family.
 #[tokio::test]
-async fn metrics_endpoint_carries_the_ten_families() {
+async fn metrics_endpoint_carries_the_eleven_families() {
     use voidwall::metrics::*;
     let (addr, _, cancel) = start_admin(true).await;
 
-    let (mode, route) = ("reverse_proxy", "/admin-ten-families");
+    let (mode, route) = ("reverse_proxy", "/admin-eleven-families");
     inc_detection("EMAIL", mode, route, "request");
     inc_blocked(mode, route, "request");
     inc_guard_detection("pii", mode, route, "request");
@@ -204,6 +204,9 @@ async fn metrics_endpoint_carries_the_ten_families() {
     DECODED_RUNS_TOTAL
         .with_label_values(&[mode, route, "request", "base64"])
         .inc();
+    VERDICT_CACHE_LOOKUPS_TOTAL
+        .with_label_values(&["pii", mode, route, "hit"])
+        .inc();
 
     let body = reqwest::get(format!("http://{addr}/metrics"))
         .await
@@ -212,7 +215,7 @@ async fn metrics_endpoint_carries_the_ten_families() {
         .await
         .unwrap();
 
-    let expected: [(&str, &str, &[&str]); 10] = [
+    let expected: [(&str, &str, &[&str]); 11] = [
         (
             "voidwall_pii_detections_total",
             "",
@@ -258,6 +261,11 @@ async fn metrics_endpoint_carries_the_ten_families() {
             "voidwall_decoded_runs_total",
             "",
             &["direction", "encoding", "mode", "route"],
+        ),
+        (
+            "voidwall_verdict_cache_lookups_total",
+            "",
+            &["guard", "mode", "result", "route"],
         ),
     ];
     for (family, suffix, labels) in expected {

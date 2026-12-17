@@ -46,7 +46,7 @@ The detection library is a separate crate and can be used on its own.
   │         └────────┬────────┴──────────────────┘          │
   │                  │                                      │
   │          ┌───────▼────────┐                             │
-  │          │Detection Engine│  interest → fan out → sort  │
+  │          │Detection Engine│  interest → cache → fan out │
   │          └───────┬────────┘                             │
   │                  │                                      │
   │          ┌───────▼────────┐                             │
@@ -167,7 +167,8 @@ whatever it needs to detect — the regex PII guard owns the scanner pool, and t
 `hidden_context` guard owns its compiled markers. The `invisible_text` guard owns
 nothing. `engine::scan_view` builds the scan view of a request unit, and
 `engine::decode` decodes the base64, base64url and hex runs of a request body for both
-views (§ 4.10).
+views (§ 4.10). `engine::verdict_cache` keeps each guard's findings for a request unit,
+so a unit sent again is not scanned again (§ 3, step 5).
 
 `forward_proxy` and `tls` are empty files. See § 7.
 
@@ -182,14 +183,23 @@ views (§ 4.10).
    `format = "openai-chat"` the body is decoded as Chat Completions instead (§ 2).
 4. The handler builds the units — one for the body, one for the URL path, one for the
    query string, one per scanned header — and hands them to the detection engine.
-5. For a request, the engine builds the scan view of the units that a guard reading it
-   selected, and the decoded view of the units that the other guards selected; both
+5. The engine applies each selected guard's declared interest. Then, for a request with
+   the verdict cache on, it keys each planned unit and reads the cache once per unit. A
+   kept verdict of a guard replaces the call of that guard for that unit, and its kept
+   findings join the result. When the kept findings block, the engine returns them, and
+   builds no view and calls no guard. A response is never looked up.
+   For a request, the engine builds the scan view of the units without a kept verdict
+   that a guard reading it selected, and the decoded view of the units without a kept
+   verdict that the other guards selected; both
    start by decoding the percent-encoding and HTML entities of each body unit. For a
    response, it builds one decoded set, with that decoding of the body units only, and
    every guard reads it (§ 4.10). It calls every guard whose declared interest matches a
-   selected unit, each with the view it reads, awaits them, maps every span to raw bytes,
-   and merges what they return into one canonically ordered finding set, with the count
-   of decoded runs.
+   selected unit, for its units without a kept verdict from the verdict cache, each with
+   the view it reads, awaits them, maps every span to raw bytes,
+   and merges what they return and the kept findings into one canonically ordered
+   finding set, with the count of decoded runs. A guard that returns without an error
+   keeps a verdict for each unit it was given, and the engine writes the new verdicts to
+   the cache once per unit. A guard that fails or is abandoned keeps none.
 6. Inside the regex PII guard, a scanner thread runs the detector chain and reduces its
    raw matches with `pii::resolve_overlaps` before returning them as findings. The
    detectors keep one decoding step of their own on what they read, in both directions:
@@ -300,6 +310,13 @@ back.
 The trait is defined in `voidwall`, not in a detection crate, because `voidwall-pii` cannot
 depend on the binary crate and the tiers after it will not share one input shape. Each
 guard adapts one detection crate to the contract.
+
+The findings a guard returns for one unit depend only on that unit's content and the
+guard's startup configuration, never on other units, the route, or time. The verdict
+cache (§ 3, step 5) relies on this rule: it keeps a guard's findings for a request unit
+and uses them in place of the guard when the same unit comes again. All four guards
+follow the rule; the regex PII guard resolves overlaps per unit. A guard that breaks it
+gets wrong verdicts from the cache, with no error.
 
 Three consequences worth stating:
 
