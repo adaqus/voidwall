@@ -226,25 +226,38 @@ regex guard found before 2a, passes. This loss was accepted on 2026-11-26 to kee
   the scan view, as 2a does for a body.
 - Decide in the proposal whether `+` in a query string decodes to a space.
 
-### 1.18 Local verdict cache
+### 1.18 Distributed verdict cache
 
-Agent requests re-send about 96% of their parts turn over turn, so every guard scans the
-same `system`, `tools[]` and old messages again on each request. The research
-(`voidwall-internal/research/detection-architecture.md` § 7 G,
-`scan-surface-justification.md` § 6) plans an in-process cache in the `Engine` that is
-keyed by the content hash of a `Unit`, so a repeated part costs one hash lookup.
+The local verdict cache is built (OpenSpec change `local-verdict-cache`, spec
+`verdict-cache`). It lives as long as the process, and each replica keeps its own. A
+distributed cache in Redis shares the verdicts between replicas and keeps them across a
+restart.
 
-Decided on 2026-12-15: the verdict cache comes first. The L1 gate is not planned for the
-near future, so the cache is the first stage after decode, in front of the interest
-filter and the guards.
+Decided on 2026-12-16:
 
-- Decide in the proposal what an entry holds, what the version part of the key covers
-  (guard configuration, model artifacts), whether an entry is per unit or per unit and
-  guard, whether a unit's `label` is part of the key, and the size limit and eviction.
-- Decide in the proposal what is stored for a unit whose guards were abandoned by a block,
-  or that met a scanner failure or a limit violation.
+- The cache keeps one Redis hash per unit, with one field per guard, as the local cache
+  groups its entries. A request makes one batched read of all its units and at most one
+  batched write for its misses, so the Redis load grows with the request rate, not with
+  units × guards.
+- The local cache stays in front of the distributed cache, and the proxy queries Redis
+  only for a local miss.
+- A unit below a size limit is not cached in Redis: it costs less to scan than to look up.
+  This rule is for Redis only; the local cache keeps every unit. Every guard is cached,
+  whatever it costs to run.
+- A Redis failure falls back to a full scan. A cache failure never lets a message pass
+  unscanned.
+- The timing side channel is not addressed for now. A cache hit answers faster than a
+  miss, so a caller who shares the proxy can learn whether a text was sent before. Keys
+  are not scoped by route or tenant.
 
-The distributed verdict cache is a separate item in `TODO.md`.
+Still open:
+
+- Decide in the proposal what the version part of the key covers (guard configuration,
+  model artifacts). The local cache needs none, because it lives no longer than its
+  config and models; a shared store outlives a restart.
+- Decide how the replicas share the secret of the keyed BLAKE3 hash. The local cache makes
+  a random secret at startup, which no other process knows.
+- Decide the size limit below which a unit is not cached.
 
 ---
 

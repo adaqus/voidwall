@@ -208,6 +208,37 @@ The admin server always runs.
 | `admin.health_path` | string | `"/healthz"` | The path of the liveness check. |
 | `admin.ready_path` | string | `"/readyz"` | The path of the readiness check. It answers 503 until every guard has loaded. |
 
+## Verdict cache: `[verdict_cache]`
+
+A chat client sends the whole conversation again on each turn. The verdict cache keeps
+the findings of each guard for each request unit, such as one message of a chat body.
+When the same unit comes again, Voidwall uses the kept findings and does not run the guard
+on that unit. The answer and the detection and blocked metrics are the same as when the
+guard runs, except when kept findings block a request (see below).
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `verdict_cache.enabled` | boolean | `true` | Keep the findings of each guard for each request unit. `false` runs every guard on every unit. |
+| `verdict_cache.max_size_mib` | integer, MiB, 1 to 17592186044415 | `64` | The largest size of the cache in memory, as Voidwall estimates it. When the cache is full, Voidwall removes entries. The real memory use is about 1.6 times this value. |
+
+- Only requests use the cache: on the reverse proxy, on `/v1/scan`, and on the request
+  side of the LiteLLM route. Voidwall scans every response.
+- The cache uses the content of a unit, as it is written in the body. A unit with one
+  changed character, with a character written as a JSON `\u` escape, or at another
+  position in a `messages` array is a new unit. Whitespace between JSON fields does not
+  make a new unit.
+- A guard that fails keeps no findings for that request. A guard that a block stops keeps
+  none either.
+- The cache holds no message text and no detected value. It holds a hash of each unit,
+  keyed with a random secret that Voidwall makes at each start, and the kinds, spans, and
+  confidences of the findings.
+- An entry does not expire. A restart starts with an empty cache.
+- When the kept findings of a request block it, Voidwall runs no guard. The `kinds` then
+  hold only the kept kinds. The kinds of the new units of that request are not listed or
+  counted.
+- A unit that every guard answers from the cache is not decoded. See
+  [guards/README.md](guards/README.md#findings-in-the-metrics) for the metrics.
+
 ## Keys of features that are not built
 
 The forward proxy and TLS are not built. These keys parse. Each `enabled = true` stops

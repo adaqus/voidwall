@@ -592,7 +592,7 @@
     },
     {
       "title": "Decoded Runs",
-      "description": "Base64, base64url and hex runs in request bodies that the engine decoded for the guards, over the selected range, by encoding. A run counts once, whichever views kept it. Decoding alone never blocks.",
+      "description": "Base64, base64url and hex runs in request bodies that the engine decoded for the guards, over the selected range, by encoding. A run counts once, whichever views kept it. A unit that every guard answers from the verdict cache is not decoded, so its runs do not count. Decoding alone never blocks.",
       "type": "bargauge",
       "gridPos": {
         "h": 8,
@@ -643,6 +643,55 @@
           "refId": "A"
         }
       ]
+    },
+    {
+      "title": "Verdict Cache Hit Ratio",
+      "description": "The share of verdict cache lookups that found a kept verdict, per interval, by guard. One lookup per request unit and selected guard that reads it. Responses are never looked up, so the direction filter does not apply. No line when the cache is off.",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 35
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": ""
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "max": 1,
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineWidth": 1
+          },
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": [
+            "mean"
+          ]
+        }
+      },
+      "targets": [
+        {
+          "expr": "sum by (guard) (increase(voidwall_verdict_cache_lookups_total{route=~\"$route\", result=\"hit\"}[$__interval])) / sum by (guard) (increase(voidwall_verdict_cache_lookups_total{route=~\"$route\"}[$__interval]))",
+          "legendFormat": "{{ guard }}",
+          "refId": "A"
+        }
+      ],
+      "interval": "30s",
+      "maxDataPoints": 100
     },
     {
       "title": "Process",

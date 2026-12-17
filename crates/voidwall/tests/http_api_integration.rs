@@ -1020,3 +1020,79 @@ async fn a_percent_encoded_marker_is_found_in_a_response() {
     .await;
     assert_eq!(json["kinds"], serde_json::json!(["HIDDEN_CONTEXT"]));
 }
+
+// ---------------------------------------------------------------------------
+// The verdict cache
+// ---------------------------------------------------------------------------
+
+/// Serialises the tests that read the lookups of the `pii` guard on
+/// `/v1/scan`, so each sees an exact change.
+static VERDICT_CACHE_METRIC: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// An API server whose engine has the verdict cache on, as configuration
+/// builds it.
+async fn start_cached_api() -> TestApi {
+    let config = AppConfig {
+        builtin_guards: BuiltinGuards::with_pii(default_pii_config()),
+        ..AppConfig::default()
+    };
+    assert!(config.verdict_cache.enabled, "the cache is on by default");
+    let engine = Arc::new(Engine::from_config(voidwall_ml::fixtures::runtime(), &config).unwrap());
+    TestApi::start_inner(Ingest::default(), default_pii_config(), engine).await
+}
+
+/// The `(miss, hit)` lookups of the `pii` guard on `/v1/scan`.
+fn pii_lookups() -> (u64, u64) {
+    use voidwall::metrics::VERDICT_CACHE_LOOKUPS_TOTAL;
+    let get = |result: &str| {
+        VERDICT_CACHE_LOOKUPS_TOTAL
+            .with_label_values(&["pii", "http_api", "global", result])
+            .get()
+    };
+    (get("miss"), get("hit"))
+}
+
+async fn scan_twice(api: &TestApi, path: &str) -> [serde_json::Value; 2] {
+    let mut answers = Vec::new();
+    for _ in 0..2 {
+        let resp = reqwest::Client::new()
+            .post(api.url(path))
+            .header("content-type", "text/plain")
+            .body("contact me at user@example.com")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        answers.push(resp.json().await.unwrap());
+    }
+    answers.try_into().unwrap()
+}
+
+/// verdict-cache, "/v1/scan reports the same result", and metrics, "/v1/scan
+/// lookups".
+#[tokio::test]
+async fn scan_the_same_body_twice_answers_the_same_and_hits() {
+    let _m = VERDICT_CACHE_METRIC.lock().await;
+    let api = start_cached_api().await;
+    let (miss, hit) = pii_lookups();
+
+    let [first, second] = scan_twice(&api, "/v1/scan").await;
+
+    assert_eq!(first, second);
+    assert_eq!(first["kinds"], serde_json::json!(["EMAIL"]));
+    assert_eq!(pii_lookups(), (miss + 1, hit + 1));
+}
+
+/// verdict-cache, "/v1/scan with direction=response".
+#[tokio::test]
+async fn scan_a_response_twice_is_never_looked_up() {
+    let _m = VERDICT_CACHE_METRIC.lock().await;
+    let api = start_cached_api().await;
+    let before = pii_lookups();
+
+    let [first, second] = scan_twice(&api, "/v1/scan?direction=response").await;
+
+    assert_eq!(first, second);
+    assert_eq!(first["kinds"], serde_json::json!(["EMAIL"]));
+    assert_eq!(pii_lookups(), before);
+}

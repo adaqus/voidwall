@@ -153,7 +153,13 @@ reachable from nowhere else.
 - Findings come back in canonical order — unit, span start, span end, guard, kind, with
   span-less findings last — so arrival order is invisible and a kind list is stable.
 - The engine short-circuits for a block and nothing else. A guard still running is
-  abandoned. A caller that reports rather than blocks waits for every guard.
+  abandoned. A caller that reports rather than blocks waits for every guard it calls.
+  The exception is the verdict cache: a guard whose verdicts for all its units are kept
+  is not called.
+- The findings a guard returns for one unit depend only on that unit's content and the
+  guard's startup configuration, never on other units, the route, or time. The verdict
+  cache relies on this rule. A guard that breaks it gets wrong verdicts from the cache,
+  with no error.
 - Shutdown is `Drop`-only. `Engine::shutdown` releases the guards and then logs.
 
 ## Detection Safety
@@ -174,7 +180,8 @@ The regex PII guard passes every `Scanner::mark_piis(_structured)` result throug
 only the resolved, non-overlapping set:
 
 - The `pii` guard's share of `/v1/scan` `matches_count` equals `resolve_overlaps(raw).len()`.
-- API and 403 `kinds` lists derive from the resolved set.
+- API and 403 `kinds` lists derive from the resolved set. The exception is a block by
+  the verdict cache's kept findings: its `kinds` come from the kept findings only.
 - `voidwall_pii_detections_total{pii_kind=...}` increments once per kind in the resolved
   match set.
 - The same value at different byte offsets remains separate PII instances.

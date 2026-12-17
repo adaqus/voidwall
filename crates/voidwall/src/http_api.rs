@@ -538,11 +538,13 @@ fn guardrail_response(payload: &GuardrailResponse) -> Response {
     resp
 }
 
-/// Increment the detection families and the decoded runs. This runs also
+/// Increment the detection families, the decoded runs and the verdict cache
+/// lookups. This runs also
 /// when a guard error turns the answer into a 500. The PII family counts the
 /// PII guards' kinds only.
 fn record_detections(scan_result: &ScanResult, pii_guards: &PiiGuards, direction: Direction) {
     metrics::inc_decoded_runs(MODE, ROUTE, direction.as_str(), scan_result.decoded_runs());
+    metrics::inc_verdict_cache_lookups(MODE, ROUTE, scan_result.lookups());
     for kind in &pii_guards.kinds(scan_result) {
         metrics::inc_detection(kind, MODE, ROUTE, direction.as_str());
     }

@@ -1617,6 +1617,7 @@ async fn run_engine(
         ctx.direction.as_str(),
         scan_result.decoded_runs(),
     );
+    metrics::inc_verdict_cache_lookups(MODE, ctx.route, scan_result.lookups());
 
     // A block from another guard wins over a guard error, whatever on_error
     // says. The error is still logged and counted, as blocked.

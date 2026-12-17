@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use super::decode::DecodedRuns;
 use super::unit::UnitId;
+use super::verdict_cache::CacheLookups;
 use crate::error::Error;
 
 /// A byte range inside a unit's source bytes.
@@ -132,6 +133,8 @@ pub struct ScanResult {
     error: Option<Error>,
     /// The encoded runs the views of the message kept, by encoding.
     decoded_runs: DecodedRuns,
+    /// The verdict cache lookups of the message, by guard.
+    lookups: CacheLookups,
 }
 
 impl ScanResult {
@@ -141,6 +144,7 @@ impl ScanResult {
             findings,
             error: None,
             decoded_runs: DecodedRuns::default(),
+            lookups: CacheLookups::default(),
         }
     }
 
@@ -150,6 +154,7 @@ impl ScanResult {
             findings,
             error,
             decoded_runs: DecodedRuns::default(),
+            lookups: CacheLookups::default(),
         }
     }
 
@@ -163,6 +168,18 @@ impl ScanResult {
     /// both views kept counts once.
     pub fn decoded_runs(&self) -> DecodedRuns {
         self.decoded_runs
+    }
+
+    /// The same result, carrying the verdict cache lookups of the message.
+    pub fn with_lookups(mut self, lookups: CacheLookups) -> Self {
+        self.lookups = lookups;
+        self
+    }
+
+    /// The verdict cache lookups of the message, by guard: empty for a
+    /// response and when the cache is off.
+    pub fn lookups(&self) -> &CacheLookups {
+        &self.lookups
     }
 
     /// Take the guard error out of the result, if a guard failed.
