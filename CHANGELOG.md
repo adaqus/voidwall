@@ -3,6 +3,12 @@
 All notable changes to Voidwall. Each section lists the conventional commits of
 one release, grouped by type.
 
+## [0.13.0] - 2026-12-18
+
+### Features
+
+- **BREAKING** **engine:** Add a local verdict cache for request units
+
 ## [0.12.0] - 2026-12-15
 
 ### Features
