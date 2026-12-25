@@ -29,16 +29,28 @@ import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
-# The published images, pinned by digest (docker image inspect --format '{{.RepoDigests}}').
-IMAGES = {
-    "0.6.1": "ghcr.io/adaqus/voidwall@sha256:4ad5125fc81c51bd1e51ffbba8b572abc4e731947f296258c74dfcaffcd8adbd",
-    "0.7.0": "ghcr.io/adaqus/voidwall@sha256:b193edea8f677baf1568a3ce6982953c0c565622506bfb392e0cfd2eeb575cf4",
-    "0.8.0": "ghcr.io/adaqus/voidwall@sha256:c07f31b7da4197ff4be19730433609f604ccebac5b76cfce1509652eb6f126dd",
-    "0.9.0": "ghcr.io/adaqus/voidwall@sha256:85bac44675606eba517c782773891b27c1a12aca29824ae54a031dded91d98a9",
-    "0.10.0": "ghcr.io/adaqus/voidwall@sha256:893a7cd97b53d82203e8ef814ab248e238e8303413c60104674f36c6d6ef7504",
+# The wolf-small model.onnx of the Hugging Face revision, which these releases ship. A
+# release that ships the converted graph (crates/voidwall-ml/export/) takes its hash
+# from docker/fetch-models.sh.
+WOLF_HF_ONNX = "49455de2407c134dd136c64ca38d67ca17f8426e99fe5c6e286d69af9932993f"
+
+# The published images, pinned by digest (docker image inspect --format '{{.RepoDigests}}'),
+# each with the SHA-256 of the wolf-small model.onnx it ships.
+RELEASES = {
+    "0.6.1": ("ghcr.io/adaqus/voidwall@sha256:4ad5125fc81c51bd1e51ffbba8b572abc4e731947f296258c74dfcaffcd8adbd",
+              WOLF_HF_ONNX),
+    "0.7.0": ("ghcr.io/adaqus/voidwall@sha256:b193edea8f677baf1568a3ce6982953c0c565622506bfb392e0cfd2eeb575cf4",
+              WOLF_HF_ONNX),
+    "0.8.0": ("ghcr.io/adaqus/voidwall@sha256:c07f31b7da4197ff4be19730433609f604ccebac5b76cfce1509652eb6f126dd",
+              WOLF_HF_ONNX),
+    "0.9.0": ("ghcr.io/adaqus/voidwall@sha256:85bac44675606eba517c782773891b27c1a12aca29824ae54a031dded91d98a9",
+              WOLF_HF_ONNX),
+    "0.10.0": ("ghcr.io/adaqus/voidwall@sha256:893a7cd97b53d82203e8ef814ab248e238e8303413c60104674f36c6d6ef7504",
+              WOLF_HF_ONNX),
 }
 
-# The guard models. "files" are checked by SHA-256 inside the container. "mount" is a
+# The guard models. "files" are checked by SHA-256 inside the container; model_files()
+# adds the file whose hash depends on the release. "mount" is a
 # folder under the fetch.py cache that is mounted on "target"; Wolf needs none, because
 # every measured image ships it (docker/fetch-models.sh).
 MODELS = {
@@ -46,8 +58,6 @@ MODELS = {
         "config": "wolf-only.toml",
         "mount": None,
         "files": {
-            "/opt/voidwall/models/wolf-small/model.onnx":
-                "49455de2407c134dd136c64ca38d67ca17f8426e99fe5c6e286d69af9932993f",
             "/opt/voidwall/models/wolf-small/tokenizer.json":
                 "7e426c3929b44e6ab4c931770b5f22b913280633f5a1c67c81e9ad64decef55c",
         },
@@ -72,6 +82,14 @@ def sh(*cmd):
     return subprocess.run(cmd, check=True, capture_output=True, text=True).stdout.strip()
 
 
+def model_files(version, model):
+    """The files of one model in one release, with the SHA-256 each must have."""
+    files = dict(MODELS[model]["files"])
+    if model == "wolf-small":
+        files["/opt/voidwall/models/wolf-small/model.onnx"] = RELEASES[version][1]
+    return files
+
+
 def start(version, model, cache, port, name):
     m = MODELS[model]
     config = os.path.join(HERE, m["config"])
@@ -82,7 +100,7 @@ def start(version, model, cache, port, name):
         mounts += ["-v", f"{os.path.abspath(os.path.join(cache, m['mount'][0]))}:{m['mount'][1]}:ro"]
     subprocess.run(["docker", "rm", "-f", name], capture_output=True)
     sh("docker", "run", "-d", "--name", name,
-       "-p", f"127.0.0.1:{port}:8083", "-p", f"127.0.0.1:{port + 1}:9090", *mounts, IMAGES[version])
+       "-p", f"127.0.0.1:{port}:8083", "-p", f"127.0.0.1:{port + 1}:9090", *mounts, RELEASES[version][0])
     deadline = time.time() + 300
     while time.time() < deadline:
         try:
@@ -94,7 +112,7 @@ def start(version, model, cache, port, name):
         time.sleep(1)
     else:
         sys.exit(f"run.py: {version} not ready after 300 s:\n" + sh("docker", "logs", name))
-    for file, expected in m["files"].items():
+    for file, expected in model_files(version, model).items():
         actual = sh("docker", "exec", name, "sha256sum", file).split()[0]
         if actual != expected:
             sys.exit(f"run.py: {version} ships {file} with SHA-256 {actual}, expected {expected}")
@@ -138,10 +156,10 @@ def vkey(v):
 
 def main():
     if sys.argv[1:] == ["--list"]:
-        print("\n".join(sorted(IMAGES, key=vkey)))
+        print("\n".join(sorted(RELEASES, key=vkey)))
         return
     ap = argparse.ArgumentParser()
-    ap.add_argument("version", choices=sorted(IMAGES))
+    ap.add_argument("version", choices=sorted(RELEASES))
     ap.add_argument("corpus_dir")
     ap.add_argument("results_dir")
     ap.add_argument("--cache", help="fetch.py cache dir (needed for browsesafe)")
@@ -168,7 +186,7 @@ def main():
     # without --model was always wolf-small.
     def provenance(corpus_sha):
         return {"corpus_sha256": corpus_sha, "model": a.model, "config_sha256": config_sha,
-                "image": IMAGES[a.version]}
+                "image": RELEASES[a.version][0]}
 
     def recorded(corpus):
         m = meta.get(corpus, {})
@@ -226,7 +244,7 @@ def main():
                          f"left in {dest}.part")
             os.replace(dest + ".part", dest)
             meta[corpus] = {"rows": len(rows), "seconds": round(time.time() - t0), "workers": a.workers,
-                            "model_files": MODELS[a.model]["files"], **provenance(corpus_sha),
+                            "model_files": model_files(a.version, a.model), **provenance(corpus_sha),
                             "finished": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")}
             with open(meta_path, "w") as f:
                 json.dump(meta, f, indent=2, sort_keys=True)

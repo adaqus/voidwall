@@ -5,6 +5,9 @@
 # tokenizer changes in 5.x do not matter here. It must be 5.x: transformers 4.57
 # misreads the `rope_parameters` of configs written by 5.x (Wolf's local RoPE theta
 # becomes 10000 instead of 160000), which moves Wolf scores by up to 3e-3.
+#
+# transformers stays at 5.24.0, the version of ../export/requirements.txt: 5.27.1
+# needs huggingface-hub 2.4 or later, and tokenizers 0.23.2 needs one below 2.0.
 tokenizers==0.23.2
 torch==2.15.0
-transformers==5.27.1
+transformers==5.24.0

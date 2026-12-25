@@ -5,8 +5,9 @@
 # Usage:
 #   docker/ctl compile             # fetch ONNX Runtime, check licenses, generate
 #                                  # notices, build release binaries on the host
-#   docker/ctl fetch_models        # fetch and verify the dev stack's model files
-#                                  # into models/ (no Hugging Face token needed)
+#   docker/ctl fetch_models        # fetch, convert, and verify the dev stack's model
+#                                  # files into models/ (no Hugging Face token
+#                                  # needed; needs docker to convert)
 #   docker/ctl start [CONFIG]      # compile + fetch_models + start proxy, echo,
 #                                  # prometheus, grafana; the proxy reads CONFIG
 #                                  # (default: docker/voidwall.toml)
@@ -30,7 +31,13 @@
 #                                  # (text_classifier) and bards v2
 #                                  # (token_classifier) against new Python
 #                                  # references, and the bards v2 INT8 check
-#                                  # (needs python3 3.11+)
+#                                  # (needs python3 3.11+, and docker when a
+#                                  # graph has to be converted)
+#   docker/ctl export-models       # convert the default models, check the
+#                                  # result, time it, and print the pins for
+#                                  # docker/fetch-models.sh; models/ keeps its
+#                                  # graphs (needs docker, cargo, and about
+#                                  # 7 GB of RAM)
 #   docker/ctl release             # on main: compute the next version from the
 #                                  # conventional commits (git-cliff), write it
 #                                  # and CHANGELOG.md, commit, tag v<version>,
@@ -334,52 +341,96 @@ cmd_injection_fp_eval() {
     "$venv/bin/python" -I "$PROJECT_DIR/$IFP_DIR/report.py" "$results" "$@"
 }
 
-# The parity files of the revisions that docker/fetch-models.sh pins. The dev
-# stack never runs them. The revisions are read from fetch-models.sh, so a new
-# revision there fails these hashes until they are updated.
-#
-# wolf-small: the PyTorch config and weights reference.py loads.
-PARITY_WOLF_CONFIG_SHA256="b5bfba7b100b4b1aa361e8160e5593695164d81ca09b47f3b26561332b520218"
-PARITY_WOLF_WEIGHTS_SHA256="88574ea37b2aaff38468194c544a5918b5e160fb9ee630bb11bba0aa3f533cf9"
-# bards v2: the PyTorch weights reference.py loads, and the fp32 ONNX export the
-# Rust test runs. Its config.json and tokenizer.json come from fetch-models.sh.
-PARITY_BARDS_WEIGHTS_SHA256="523c77eee36814d45065bce31867c119a70bf54d9269eac743aed5e988a29623"
-PARITY_BARDS_ONNX_SHA256="9c1bdd68c2c270c3e7305a7b4437a35d76313080dae07c0b9e5e2e310efb14c0"
+# The original ONNX graphs export-models compares the conversion with, at the
+# revisions docker/fetch-models.sh pins.
+EXPORT_WOLF_ONNX_SHA256="49455de2407c134dd136c64ca38d67ca17f8426e99fe5c6e286d69af9932993f"
+EXPORT_BARDS_ONNX_SHA256="9c1bdd68c2c270c3e7305a7b4437a35d76313080dae07c0b9e5e2e310efb14c0"
+EXPORT_BARDS_INT8_SHA256="1ee975af537a3ae507769703c03fc83880cce7e2706bc6d2dc1fd9db861acfa1"
+
+# `max_tokens,overlap_tokens` of one guard in docker/voidwall.toml.
+guard_window() {
+    local window
+    window="$(awk -v section="[guards.$1]" '
+        /^\[/ { in_section = ($1 == section) }
+        in_section && $1 == "max_tokens" { max = $3 }
+        in_section && $1 == "overlap_tokens" { overlap = $3 }
+        END { if (max != "" && overlap != "") print max "," overlap }
+    ' "$SCRIPT_DIR/voidwall.toml")"
+    if [[ -z "$window" ]]; then
+        echo "Cannot read max_tokens and overlap_tokens of guard $1 from docker/voidwall.toml." >&2
+        return 1
+    fi
+    echo "$window"
+}
+
+cmd_export_models() {
+    # The pins, fetch, fetch_inputs, and convert_python.
+    source "$SCRIPT_DIR/fetch-models.sh"
+    "$SCRIPT_DIR/fetch-ort.sh"
+    local wolf_window bards_window
+    wolf_window="$(guard_window prompt_injection)"
+    bards_window="$(guard_window pii_ml)"
+
+    # Everything this run converts lands here and goes away with the run, so a
+    # failed check leaves no converted graph on disk.
+    mkdir -p "$CONVERT_DIR"
+    local work
+    work="$(mktemp -d "$CONVERT_DIR/export.XXXXXX")"
+    # shellcheck disable=SC2064  # expanded now: `work` is local
+    trap "rm -rf '$work'" EXIT
+    local tool="$EXPORT_DIR/export.py" originals="$CONVERT_DIR/original"
+    local graphs="$work/graphs" paths="$work/paths"
+
+    convert_python "$work" "$tool" notice \
+        "$WOLF_REPO@$WOLF_REVISION" "$BARDS_REPO@$BARDS_REVISION"
+    fetch_inputs
+    fetch "$WOLF_URL/onnx/onnx_fp32/model.onnx" "$originals/wolf-small-model.onnx" \
+        "$EXPORT_WOLF_ONNX_SHA256"
+    fetch "$BARDS_URL/onnx/model.onnx" "$originals/bards-v2-model.onnx" \
+        "$EXPORT_BARDS_ONNX_SHA256"
+    fetch "$BARDS_URL/onnx/model_quantized.onnx" \
+        "$originals/bards-v2-model_quantized.onnx" "$EXPORT_BARDS_INT8_SHA256"
+    convert_python "$work" "$tool" quantization --originals "$originals"
+
+    local sources=(
+        --wolf-weights "$SOURCES_DIR/wolf-small/model.safetensors"
+        --wolf-config "$SOURCES_DIR/wolf-small/config.json"
+        --bards-weights "$SOURCES_DIR/bards-v2/model.safetensors"
+        --bards-config "$BARDS_DIR/config.json"
+    )
+    local settings=(
+        --wolf-tokenizer "$WOLF_DIR/tokenizer.json"
+        --bards-tokenizer "$BARDS_DIR/tokenizer.json"
+        --wolf-window "$wolf_window"
+        --bards-window "$bards_window"
+    )
+    echo "Converting the models..."
+    convert_python "$work" "$EXPORT_DIR/convert.py" "${sources[@]}" \
+        --out "$graphs" --paths "$paths"
+    convert_python "$work" "$tool" check --originals "$originals" \
+        --graphs "$graphs" --paths "$paths" "${sources[@]}" "${settings[@]}"
+
+    echo "Running the voidwall-ml load checks..."
+    VOIDWALL_CONVERTED_DIR="$graphs" VOIDWALL_MODELS_DIR="$MODELS_DIR" \
+        VOIDWALL_WOLF_WINDOW="$wolf_window" VOIDWALL_BARDS_WINDOW="$bards_window" \
+        cargo test --manifest-path "$PROJECT_DIR/Cargo.toml" -p voidwall-ml --release \
+        -- --ignored --exact load::tests::converted_models_load \
+        | tee "$work/load.log"
+    # `--exact` exits 0 when it matches no test, so a renamed one would pass.
+    grep -qx 'test load::tests::converted_models_load \.\.\. ok' "$work/load.log" || {
+        echo "export-models: the load checks did not run" >&2
+        exit 1
+    }
+
+    convert_python "$work" "$tool" latency --originals "$originals" \
+        --graphs "$graphs" "${settings[@]}"
+
+    echo "All checks passed. The pins of the converted graphs:"
+    (cd "$graphs" && sha256sum wolf-small-model.onnx bards-v2-model.onnx \
+        bards-v2-model_quantized.onnx)
+}
+
 PARITY_TORCH_INDEX="https://download.pytorch.org/whl/cpu"
-
-# Downloads URL to DEST unless DEST already has the pinned hash. The download is
-# renamed to DEST only after its hash matches.
-parity_fetch() {
-    local url="$1" dest="$2" expected="$3"
-    local name="${dest#"$PROJECT_DIR"/}"
-    if [ -f "$dest" ] && [ "$(sha256sum "$dest" | cut -d' ' -f1)" = "$expected" ]; then
-        echo "Model file verified: $name"
-        return
-    fi
-    echo "Fetching model file: $name"
-    curl -fL --retry 3 -o "$dest.part" "$url"
-    local actual
-    actual="$(sha256sum "$dest.part" | cut -d' ' -f1)"
-    if [ "$actual" != "$expected" ]; then
-        rm -f "$dest.part"
-        echo "SHA-256 mismatch for $name: expected $expected, got $actual" >&2
-        exit 1
-    fi
-    mv "$dest.part" "$dest"
-}
-
-# The Hugging Face URL of the files at the revision fetch-models.sh pins for the
-# model whose variables start with PREFIX (WOLF or BARDS).
-parity_url() {
-    local repo revision
-    repo="$(sed -n "s/^$1_REPO=\"\(.*\)\"$/\1/p" "$SCRIPT_DIR/fetch-models.sh")"
-    revision="$(sed -n "s/^$1_REVISION=\"\(.*\)\"$/\1/p" "$SCRIPT_DIR/fetch-models.sh")"
-    if [ -z "$repo" ] || [ -z "$revision" ]; then
-        echo "Cannot read $1_REPO and $1_REVISION from docker/fetch-models.sh." >&2
-        exit 1
-    fi
-    echo "https://huggingface.co/$repo/resolve/$revision"
-}
 
 cmd_parity() {
     if ! command -v python3 >/dev/null; then
@@ -394,22 +445,22 @@ cmd_parity() {
     local parity_dir="$PROJECT_DIR/.cache/parity"
     local run_dir="$parity_dir/run"
     local src_dir="$PROJECT_DIR/crates/voidwall-ml/parity"
-    local wolf_url bards_url
-    wolf_url="$(parity_url WOLF)"
-    bards_url="$(parity_url BARDS)"
 
+    # --inputs checks the sources, which the full fetch reads only to convert;
+    # the full fetch then makes each converted graph that is missing or stale.
+    "$SCRIPT_DIR/fetch-models.sh" --inputs
     "$SCRIPT_DIR/fetch-models.sh"
-    mkdir -p "$parity_dir/hf/wolf-small" "$parity_dir/hf/bards-v2/onnx"
-    parity_fetch "$wolf_url/config.json" "$parity_dir/hf/wolf-small/config.json" \
-        "$PARITY_WOLF_CONFIG_SHA256"
-    parity_fetch "$wolf_url/model.safetensors" "$parity_dir/hf/wolf-small/model.safetensors" \
-        "$PARITY_WOLF_WEIGHTS_SHA256"
-    parity_fetch "$bards_url/model.safetensors" "$parity_dir/hf/bards-v2/model.safetensors" \
-        "$PARITY_BARDS_WEIGHTS_SHA256"
-    parity_fetch "$bards_url/onnx/model.onnx" "$parity_dir/hf/bards-v2/onnx/model.onnx" \
-        "$PARITY_BARDS_ONNX_SHA256"
-    # The config.json fetch-models.sh verified, which reference.py and the test both read.
-    ln -sfn ../../../../models/bards-v2/config.json "$parity_dir/hf/bards-v2/config.json"
+    # The directories the pins and the files are in.
+    source "$SCRIPT_DIR/fetch-models.sh"
+    # reference.py loads a config.json and a model.safetensors from one
+    # directory, so link the verified files into one per model.
+    local hf="$parity_dir/hf" file
+    mkdir -p "$hf/wolf-small" "$hf/bards-v2"
+    for file in config.json model.safetensors; do
+        ln -sfn "$SOURCES_DIR/wolf-small/$file" "$hf/wolf-small/$file"
+    done
+    ln -sfn "$SOURCES_DIR/bards-v2/model.safetensors" "$hf/bards-v2/model.safetensors"
+    ln -sfn "$BARDS_DIR/config.json" "$hf/bards-v2/config.json"
 
     # The marker records what the venv holds; a changed requirements.txt makes it again.
     local venv="$parity_dir/venv"
@@ -443,7 +494,7 @@ cmd_parity() {
     mkdir -p "$run_dir/wolf-small" "$run_dir/bards-v2"
     ln -s ../../../../models/wolf-small/model.onnx "$run_dir/wolf-small/model.onnx"
     ln -s ../../../../models/wolf-small/tokenizer.json "$run_dir/wolf-small/tokenizer.json"
-    ln -s ../../hf/bards-v2/onnx/model.onnx "$run_dir/bards-v2/model.onnx"
+    ln -s ../../../convert/bards-v2-model.onnx "$run_dir/bards-v2/model.onnx"
     ln -s ../../../../models/bards-v2/tokenizer.json "$run_dir/bards-v2/tokenizer.json"
     ln -s ../../../../models/bards-v2/config.json "$run_dir/bards-v2/config.json"
     # The INT8 file the dev stack runs, for the test's INT8 check against a plain session.
@@ -560,13 +611,14 @@ cmd_release() {
 # ---------------------------------------------------------------------------
 
 usage() {
-    echo "Usage: $0 {compile|fetch_models|start [CONFIG]|stop|start_echo_server|soak|ai4p-eval|piimb-eval|parity|release}"
+    echo "Usage: $0 {compile|fetch_models|start [CONFIG]|stop|start_echo_server|soak|ai4p-eval|piimb-eval|parity|export-models|release}"
     exit 1
 }
 
 case "${1:-}" in
     compile)          cmd_compile ;;
     fetch_models)     cmd_fetch_models ;;
+    export-models)    cmd_export_models ;;
     start)            shift; cmd_start "$@" ;;
     stop)             cmd_stop ;;
     start_echo_server) cmd_start_echo_server ;;

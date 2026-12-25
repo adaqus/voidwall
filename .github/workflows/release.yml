@@ -85,14 +85,17 @@ jobs:
           path: .ort
           key: ort-${{ hashFiles('docker/fetch-ort.sh') }}
 
-      # Keyed by the script, which holds the pinned hashes. The script verifies
-      # every restored file and fetches again any that does not match.
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # The cache that ci.yml saves on main, with the same paths and key. The
+      # script re-hashes every restored file, and converts when there is no
+      # cache. No save: no other run can read a cache of a tag.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: models
-          key: models-${{ hashFiles('docker/fetch-models.sh') }}
+          path: |
+            models
+            .cache/convert/bards-v2-model.onnx
+          key: models-${{ hashFiles('docker/fetch-models.sh', 'crates/voidwall-ml/export/**') }}
 
-      - name: Fetch and verify the models
+      - name: Fetch, convert, and verify the models
         run: docker/fetch-models.sh
 
       - name: Build the release binary

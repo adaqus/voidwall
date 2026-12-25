@@ -9,7 +9,8 @@
 # Unicode tag run (INVISIBLE_TEXT), /v1/scan reports no PERSON_NAME for a
 # weekday phrase or a full name from any guard, /v1/scan reports an email
 # address as EMAIL_ADDRESS from the pii_ml guard, and nothing listens on the
-# reverse proxy port. Then it checks
+# reverse proxy port, and each default model has its MODIFICATIONS notice. Then it
+# checks
 # `--version` against VERSION, `--print-config` against
 # docker/voidwall-image.toml, and,
 # for each commented route block of that config, that the config with the block
@@ -132,6 +133,13 @@ if probe 8082; then
     fail "something listens on the reverse proxy port 8082"
 fi
 pass "nothing listens on the reverse proxy port"
+
+for model in wolf-small bards-v2; do
+    docker exec "$CID" cat "/opt/voidwall/models/$model/MODIFICATIONS" \
+        | cmp -s - "$SCRIPT_DIR/../crates/voidwall-ml/export/notices/$model-MODIFICATIONS" \
+        || fail "the $model MODIFICATIONS file is missing or differs from export/notices/"
+done
+pass "each default model has its MODIFICATIONS notice"
 
 docker rm -f "$CID" >/dev/null
 CID=""

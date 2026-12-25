@@ -1,0 +1,18 @@
+onnx/model_quantized.onnx in this directory is modified. Voidwall made these changes.
+
+Original model: bardsai/eu-pii-anonimization-multilang-v2
+https://huggingface.co/bardsai/eu-pii-anonimization-multilang-v2
+Revision: 5e61416e77675881185767fc0c67759d48b35592
+License: Apache-2.0 (see LICENSE)
+
+Changes:
+
+- The ONNX graph is exported again from the model's PyTorch weights
+  (model.safetensors).
+- Voidwall quantized the linear layers and the embedding table to INT8 with ONNX
+  Runtime, with settings that give the same weights as the original
+  model_quantized.onnx.
+- Inputs longer than 448 tokens use a banded form of the local attention layers. An
+  If node chooses the path by the input length.
+- Each residual Add and its LayerNormalization are one SkipLayerNormalization node
+  of ONNX Runtime.
