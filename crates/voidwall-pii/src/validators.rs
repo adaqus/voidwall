@@ -1136,7 +1136,7 @@ pub(crate) fn fr_nif_check(s: &str) -> bool {
     if clean.len() != 13 || !clean.chars().all(|c| c.is_ascii_digit()) {
         return false;
     }
-    matches!(clean.as_bytes()[0], b'0' | b'1' | b'2' | b'3')
+    matches!(clean.as_bytes()[0], b'0'..=b'3')
 }
 
 /// German Steuer-ID (Steueridentifikationsnummer) check: ISO 7064 MOD 11,10.
