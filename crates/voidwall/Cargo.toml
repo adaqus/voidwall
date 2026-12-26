@@ -68,7 +68,7 @@ utoipa = "6"
 # Verdict cache: bounded in-process store, keyed by a hash of the unit
 quick_cache = "0.8"
 blake3 = "1"
-getrandom = "0.3"
+getrandom = "0.4"
 
 [dev-dependencies]
 # Fixture models for the model guard tests.
