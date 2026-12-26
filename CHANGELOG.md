@@ -3,6 +3,30 @@
 All notable changes to Voidwall. Each section lists the conventional commits of
 one release, grouped by type.
 
+## [0.13.1] - 2026-12-26
+
+### Bug Fixes
+
+- Clippy fix
+
+### Build
+
+- **deps:** Bump transformers in /crates/voidwall-ml/parity
+- **deps:** Bump hyper-util from 0.1.21 to 0.1.22
+- **deps:** Bump http-body-util from 0.1.3 to 0.1.5
+- **deps:** Bump serde from 1.0.229 to 1.0.230
+- **models:** Convert the default models at build time
+- **deps:** Bump unicode-segmentation from 1.13.3 to 1.14.0
+- **deps:** Bump tikv-jemallocator from 0.7.0 to 0.8.0
+- **deps:** Bump tracing-subscriber from 0.3.23 to 0.3.24
+- **deps:** Bump getrandom from 0.3.4 to 0.4.3
+- **deps:** Bump rustls from 0.23.48 to 0.23.49
+
+### CI
+
+- **deps:** Bump taiki-e/install-action from 2.90.16 to 2.91.1
+- **deps:** Bump taiki-e/install-action from 2.91.1 to 2.91.7
+
 ## [0.13.0] - 2026-12-18
 
 ### Features
