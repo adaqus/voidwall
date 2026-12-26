@@ -6,9 +6,9 @@ LABEL org.opencontainers.image.source="https://github.com/adaqus/voidwall"
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-# The default models, fetched and verified by `docker/fetch-models.sh`, with
-# their licenses. They change least, so they come first and a rebuild with the
-# same models reuses their layers. The dev stack mounts its own copies over
+# The default models, from `docker/fetch-models.sh`, with their licenses and
+# MODIFICATIONS notices. They change least, so they come first and a rebuild with
+# the same models reuses their layers. The dev stack mounts its own copies over
 # these.
 COPY models/wolf-small/ /opt/voidwall/models/wolf-small/
 COPY models/bards-v2/ /opt/voidwall/models/bards-v2/

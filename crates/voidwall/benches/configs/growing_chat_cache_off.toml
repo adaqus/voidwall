@@ -29,7 +29,7 @@ scanner_threads = 6
 # model reference — and its surface defaults to the body alone, because each
 # unit it admits costs one model execution.
 #
-# `docker/ctl fetch_models` downloads Wolf Defender Prompt-Injection Detector
+# `docker/ctl fetch_models` makes Wolf Defender Prompt-Injection Detector
 # Small v2 into models/wolf-small/, and the compose file mounts it: the dev stack
 # mounts its own copies over the models in the image. The guard loads its model at startup (/readyz answers 503 until
 # it ends) and blocks on its findings. A model that fails to load stops the start.
@@ -49,7 +49,7 @@ overlap_tokens = 64             # optional; default min(128, max_tokens / 2)
 PROMPT_INJECTION = 0.9
 
 # A PII token classifier beside the regex PII guard. `docker/ctl fetch_models`
-# downloads bards.ai's EU PII anonimization multilang v2 (INT8) into
+# makes bards.ai's EU PII anonimization multilang v2 (INT8) into
 # models/bards-v2/, and the compose file mounts it. It finds values with no fixed
 # shape, such as postal addresses and dates of birth, in any language the model
 # knows.

@@ -8,6 +8,14 @@ separate model section, and two guards never share a loaded model.
 The image ships only the default models. To run another model, mount its files as a
 volume and point the guard at them.
 
+The default models are Wolf Defender Prompt-Injection Detector Small v2 (fp32), from
+[patronus-studio](https://huggingface.co/patronus-studio/wolf-defender-prompt-injection-small),
+and EU PII anonimization multilang v2 (INT8), from
+[bards.ai](https://huggingface.co/bardsai/eu-pii-anonimization-multilang-v2). Voidwall
+builds their ONNX graphs from the PyTorch weights of these models, so the files differ
+from the ONNX files in the two repositories. The `MODIFICATIONS` file beside each model in
+`/opt/voidwall/models/` lists the changes.
+
 `voidwall --validate` checks every rule below and that each named file exists. It does
 not load a model. The model, the tokenizer, and `config.json` are checked when the guard
 loads at startup, and a guard that fails to load stops the start. The messages are in

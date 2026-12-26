@@ -30,11 +30,12 @@ A `token_classifier` model passes when:
   alone differs from PyTorch 2.15 by up to 1.41e-4
 - the spans and their types equal the reference's
 
-The token test runs the fp32 ONNX export. The INT8 file the dev stack runs is not
+The token test runs the fp32 ONNX graph. The INT8 file the dev stack runs is not
 compared with Python: the ONNX Runtime build Voidwall links and the Python wheel of the
 same version round some fp32 operations apart, and dynamic quantization turns that into
-whole quantization steps. On the text set, pooled probabilities differ by up to 0.276 and
-1 of 78 spans differs. The cause is in `voidwall-internal/research/pii-model/int8-gap.md`.
+whole quantization steps. On the model repository's own INT8 graph, not the converted one
+that ships now, pooled probabilities differed from Python by up to 0.276 on the text set,
+and 1 of 78 spans differed. The cause is in `voidwall-internal/research/pii-model/int8-gap.md`.
 
 Instead, a `token_classifier` directory that also holds `model_quantized.onnx` gets the
 INT8 check (`quantized_logits_match_a_plain_session`). Every window of the text set runs
@@ -46,7 +47,8 @@ the prepacked weights.
 ## Run
 
 For the two models the dev stack runs, one command does every step below with pinned
-model files and new references:
+model files and new references. It tests the converted graphs that
+`docker/fetch-models.sh` makes:
 
 ```bash
 docker/ctl parity
@@ -66,7 +68,7 @@ other models there. See `DEVELOPMENT.md`.
 For any other model, such as PIGuard, do the steps by hand:
 
 1. Make a Python environment with `requirements.txt`.
-2. Lay out one directory per model. `model.onnx` is the fp32 ONNX export, and
+2. Lay out one directory per model. `model.onnx` is the fp32 ONNX graph, and
    `tokenizer.json` is the file the guard will use. A `token_classifier` model also
    needs its `config.json`:
 

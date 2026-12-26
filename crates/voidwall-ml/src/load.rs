@@ -808,4 +808,62 @@ mod tests {
         fn assert_send<T: Send>() {}
         assert_send::<Worker>();
     }
+
+    fn var(name: &str) -> String {
+        std::env::var(name).unwrap_or_else(|_| panic!("set {name}; docker/ctl export-models does"))
+    }
+
+    /// `max_tokens,overlap_tokens` of one model in `docker/voidwall.toml`.
+    fn window(name: &str) -> (usize, usize) {
+        let value = var(name);
+        let (max, overlap) = value.split_once(',').expect("max_tokens,overlap_tokens");
+        (max.parse().unwrap(), overlap.parse().unwrap())
+    }
+
+    /// The load checks on the three graphs `docker/ctl export-models` converted.
+    #[test]
+    #[ignore = "needs the converted graphs; run docker/ctl export-models"]
+    fn converted_models_load() {
+        let graphs = PathBuf::from(var("VOIDWALL_CONVERTED_DIR"));
+        let models = PathBuf::from(var("VOIDWALL_MODELS_DIR"));
+        let (wolf, bards) = (models.join("wolf-small"), models.join("bards-v2"));
+        for (graph, adapter, model, window_var) in [
+            (
+                "wolf-small-model.onnx",
+                AdapterKind::TextClassifier,
+                &wolf,
+                "VOIDWALL_WOLF_WINDOW",
+            ),
+            (
+                "bards-v2-model.onnx",
+                AdapterKind::TokenClassifier,
+                &bards,
+                "VOIDWALL_BARDS_WINDOW",
+            ),
+            (
+                "bards-v2-model_quantized.onnx",
+                AdapterKind::TokenClassifier,
+                &bards,
+                "VOIDWALL_BARDS_WINDOW",
+            ),
+        ] {
+            let (max_tokens, overlap) = window(window_var);
+            let settings = LoadSettings {
+                adapter,
+                model_path: graphs.join(graph),
+                tokenizer_path: model.join("tokenizer.json"),
+                config_path: (adapter == AdapterKind::TokenClassifier)
+                    .then(|| model.join("config.json")),
+                max_tokens,
+                overlap_tokens: Some(overlap),
+                max_body_size: NonZeroUsize::new(1 << 20).unwrap(),
+                // Two, so the sessions share the weights as a server's do.
+                workers: NonZeroUsize::new(2).unwrap(),
+                intra_op_threads: NonZeroUsize::MIN,
+            };
+            if let Err(e) = load(crate::fixtures::runtime(), &settings) {
+                panic!("{graph} fails the load checks: {e}");
+            }
+        }
+    }
 }
