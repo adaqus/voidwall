@@ -8,6 +8,6 @@
 #
 # transformers stays at 5.24.0, the version of ../export/requirements.txt: 5.27.1
 # needs huggingface-hub 2.4 or later, and tokenizers 0.23.2 needs one below 2.0.
-tokenizers==0.23.2
+tokenizers==1.0.0
 torch==2.15.0
 transformers==5.24.0
