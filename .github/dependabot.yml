@@ -12,6 +12,9 @@ updates:
     directory: /crates/voidwall-ml/parity
     schedule:
       interval: weekly
+    # transformers follows export/requirements.txt; see requirements.txt.
+    ignore:
+      - dependency-name: transformers
     commit-message:
       prefix: build
       include: scope

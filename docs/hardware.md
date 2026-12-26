@@ -32,7 +32,7 @@ image. Its `invisible_text` guard holds no data of its own. `pii` is the [regex 
 
 | CPUs for the container | Model threads | Memory when ready | Memory after load |
 |---|---|---|---|
-| 12 | 6 for each model guard | 1.8 GiB | 3.7 GiB |
+| 12 | 6 for each model guard | 2.0 GiB | 3.7 GiB |
 | 4 (`--cpus=4`) | 2 for each model guard | 1.8 GiB | 2.2 GiB |
 | 12, regex `pii` guard only | None | 280 MiB | 290 MiB |
 
@@ -71,11 +71,11 @@ one `/v1/scan` request at a time:
 
 | Body | Config of the image | Regex `pii` guard only |
 |---|---|---|
-| 1 KB of text | 0.15 s | under 1 ms |
-| 4 KB of text | 1.0 s | Not measured |
-| 16 KB of text | 5.9 s | about 1 ms |
+| 1 KB of text | 0.08 s | under 1 ms |
+| 4 KB of text | 0.4 s | Not measured |
+| 16 KB of text | 2.3 s | about 1 ms |
 
 This is not a benchmark. Measure with your own traffic and hardware.
 
-Startup takes about 10 seconds with the config of the image, while the models load.
+Startup takes about 14 seconds with the config of the image, while the models load.
 `/readyz` answers 503 until they are loaded.

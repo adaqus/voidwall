@@ -34,7 +34,7 @@ jobs:
       - name: Install native build dependencies
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake libboost-dev patch xz-utils
 
-      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
         with:
           tool: cargo-deny
 
@@ -51,6 +51,37 @@ jobs:
         run: docker/fetch-ort.sh
         env:
           GH_TOKEN: ${{ github.token }}
+
+      # On main only: a release tag can read a cache of the default branch, not
+      # one of another tag. The key covers the pins and the conversion, so a
+      # change to either converts here, before a release. release.yml restores
+      # with the same paths and key.
+      - name: Restore the models
+        if: github.ref == 'refs/heads/main'
+        id: models
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            models
+            .cache/convert/bards-v2-model.onnx
+          key: models-${{ hashFiles('docker/fetch-models.sh', 'crates/voidwall-ml/export/**') }}
+
+      - name: Fetch, convert, and verify the models
+        if: github.ref == 'refs/heads/main'
+        run: docker/fetch-models.sh
+
+      # Saved at once, so a later failing step does not lose the conversion.
+      - name: Save the models
+        if: github.ref == 'refs/heads/main' && steps.models.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            models
+            .cache/convert/bards-v2-model.onnx
+          key: ${{ steps.models.outputs.cache-primary-key }}
+
+      - name: Test the model fetch script
+        run: docker/test-fetch-models.sh
 
       - name: License gate
         run: cargo deny check licenses
@@ -71,7 +102,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
         with:
           tool: committed@1.1.11
 
