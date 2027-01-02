@@ -48,7 +48,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 clap = { version = "4", features = ["derive", "env"] }
 
 # Allocator
-tikv-jemallocator = "0.7"
+tikv-jemallocator = "0.8"
 
 # PII scanning
 voidwall-pii = { path = "../voidwall-pii" }
@@ -66,9 +66,9 @@ memchr = "2.8"
 utoipa = "6"
 
 # Verdict cache: bounded in-process store, keyed by a hash of the unit
-quick_cache = "0.8"
+quick_cache = "1.0"
 blake3 = "1"
-getrandom = "0.3"
+getrandom = "0.4"
 
 [dev-dependencies]
 # Fixture models for the model guard tests.
